@@ -1,0 +1,16 @@
+{
+  "name": "turboai",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Modular AI programming assistant extension for TurboWarp",
+  "scripts": {
+    "build": "node tools/packer.js",
+    "build:dev": "node tools/packer.js --dev",
+    "clean": "node tools/packer.js --clean",
+    "test": "node tools/verify.js"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

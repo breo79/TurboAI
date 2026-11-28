@@ -1,0 +1,186 @@
+import {
+  AIProvider,
+  ProviderError,
+  normalizeModelInfo,
+  sortDiscoveredModels
+} from './provider.js';
+
+const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+
+const PREVIEW_PATTERNS = [/preview/i, /beta/i, /alpha/i, /experimental/i, /exp\b/i];
+
+function isTextOutputModel(entry) {
+  if (!entry || !entry.id) return false;
+  const outputModalities = entry?.architecture?.output_modalities;
+  if (Array.isArray(outputModalities) && outputModalities.length > 0) {
+    return outputModalities.includes('text');
+  }
+  const modality = entry?.architecture?.modality;
+  if (typeof modality === 'string' && modality.includes('->')) {
+    const outPart = modality.split('->')[1] || '';
+    return outPart.includes('text');
+  }
+  return true;
+}
+
+export class OpenRouterProvider extends AIProvider {
+  constructor(options = {}) {
+    super(options);
+    this.id = 'openrouter';
+    this.name = 'OpenRouter';
+    this.description = 'Unified gateway across multiple AI model families.';
+    this.apiKeyPlaceholder = 'sk-or-v1-...';
+    this.docsUrl = 'https://openrouter.ai/keys';
+    this.requiresKeyForModels = false;
+  }
+
+  async discoverModels(apiKey = '', { signal } = {}) {
+    const headers = {};
+    const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (trimmedKey) {
+      headers.Authorization = `Bearer ${trimmedKey}`;
+    }
+
+    const data = await this._requestJson(`${OPENROUTER_BASE_URL}/models`, {
+      method: 'GET',
+      headers,
+      signal
+    });
+
+    const rawList = Array.isArray(data?.data) ? data.data : [];
+    const normalized = rawList
+      .filter((entry) => isTextOutputModel(entry))
+      .map((entry) => {
+        const id = entry.id;
+        const name = entry.name || id;
+        const supportedParams = Array.isArray(entry.supported_parameters)
+          ? entry.supported_parameters
+          : null;
+
+        const isPreview =
+          PREVIEW_PATTERNS.some((re) => re.test(id)) ||
+          PREVIEW_PATTERNS.some((re) => re.test(name));
+        const isRoutingAlias = /:free$|:extended$|:nitro$|:floor$/i.test(id) || id === 'openrouter/auto';
+
+        return normalizeModelInfo({
+          id,
+          name,
+          description: typeof entry.description === 'string' ? entry.description : '',
+          contextLength: Number.isFinite(entry.context_length) ? entry.context_length : null,
+          maxOutputTokens: Number.isFinite(entry?.top_provider?.max_completion_tokens)
+            ? entry.top_provider.max_completion_tokens
+            : null,
+          stability: isPreview ? 'preview' : 'stable',
+          recommended: !isPreview && !isRoutingAlias,
+          supportsTemperature: supportedParams ? supportedParams.includes('temperature') : true,
+          supportsMaxTokens: supportedParams ? supportedParams.includes('max_tokens') : true
+        });
+      });
+
+    return sortDiscoveredModels(normalized);
+  }
+
+  buildRequest({
+    apiKey,
+    model,
+    messages,
+    systemPrompt = '',
+    temperature = null,
+    maxTokens = null,
+    modelInfo = null
+  }) {
+    const formattedMessages = [];
+    if (systemPrompt && systemPrompt.trim()) {
+      formattedMessages.push({
+        role: 'system',
+        content: systemPrompt.trim()
+      });
+    }
+
+    for (const msg of messages) {
+      if (!msg || !msg.content) continue;
+      if (msg.role === 'user' || msg.role === 'assistant') {
+        formattedMessages.push({
+          role: msg.role,
+          content: String(msg.content)
+        });
+      }
+    }
+
+    const body = {
+      model,
+      messages: formattedMessages
+    };
+
+    const supportsTemp = modelInfo ? modelInfo.supportsTemperature : true;
+    if (supportsTemp && typeof temperature === 'number' && Number.isFinite(temperature)) {
+      body.temperature = temperature;
+    }
+
+    const supportsMax = modelInfo ? modelInfo.supportsMaxTokens : true;
+    if (supportsMax && typeof maxTokens === 'number' && Number.isFinite(maxTokens) && maxTokens > 0) {
+      body.max_tokens = Math.round(maxTokens);
+    }
+
+    const referer =
+      typeof globalThis.location?.origin === 'string' && globalThis.location.origin !== 'null'
+        ? globalThis.location.origin
+        : 'https://turbowarp.org';
+
+    return {
+      url: `${OPENROUTER_BASE_URL}/chat/completions`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+        'HTTP-Referer': referer,
+        'X-Title': 'TurboAI'
+      },
+      body
+    };
+  }
+
+  parseResponse(data, requestedModel = '') {
+    const choice = Array.isArray(data?.choices) ? data.choices[0] : null;
+    const content = typeof choice?.message?.content === 'string' ? choice.message.content : '';
+
+    if (!content.trim()) {
+      throw new ProviderError('OpenRouter returned an empty response.', {
+        providerId: this.id,
+        code: 'empty_response',
+        details: data
+      });
+    }
+
+    return {
+      content,
+      finishReason: choice?.finish_reason || 'stop',
+      usage: data?.usage || null,
+      model: data?.model || requestedModel
+    };
+  }
+
+  normalizeError(status, body, fallbackMessage) {
+    const rawMeta = body?.error?.metadata?.raw;
+    const baseMsg = body?.error?.message || fallbackMessage;
+    const message = rawMeta ? `${baseMsg} (${rawMeta})` : baseMsg;
+
+    if (status === 401) {
+      return new ProviderError(`OpenRouter authentication failed: ${message}`, {
+        providerId: this.id,
+        status,
+        code: 'auth_error',
+        details: body
+      });
+    }
+    if (status === 402) {
+      return new ProviderError(`OpenRouter credits exhausted: ${message}`, {
+        providerId: this.id,
+        status,
+        code: 'insufficient_credits',
+        details: body
+      });
+    }
+    return super.normalizeError(status, body, message);
+  }
+}

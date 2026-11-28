@@ -1,0 +1,173 @@
+import {
+  AIProvider,
+  ProviderError,
+  normalizeModelInfo,
+  sortDiscoveredModels
+} from './provider.js';
+
+const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+
+const PREVIEW_PATTERNS = [/-exp/i, /experimental/i, /preview/i, /learnlm/i];
+const NON_CHAT_PATTERNS = [/embedding/i, /imagen/i, /veo/i, /aqa/i, /tts/i];
+
+function stripModelPrefix(name) {
+  return String(name || '').replace(/^models\//, '');
+}
+
+export class GeminiProvider extends AIProvider {
+  constructor(options = {}) {
+    super(options);
+    this.id = 'gemini';
+    this.name = 'Google Gemini';
+    this.description = 'Google Gemini Developer API.';
+    this.apiKeyPlaceholder = 'AIza...';
+    this.docsUrl = 'https://aistudio.google.com/apikey';
+    this.requiresKeyForModels = true;
+  }
+
+  async discoverModels(apiKey, { signal } = {}) {
+    const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!trimmedKey) {
+      throw new ProviderError('Enter a Google Gemini API key to load available models.', {
+        providerId: this.id,
+        status: 401,
+        code: 'missing_api_key'
+      });
+    }
+
+    const data = await this._requestJson(`${GEMINI_BASE_URL}/models`, {
+      method: 'GET',
+      headers: {
+        'x-goog-api-key': trimmedKey
+      },
+      signal
+    });
+
+    const rawList = Array.isArray(data?.models) ? data.models : [];
+    const normalized = rawList
+      .filter((entry) => {
+        const methods = entry?.supportedGenerationMethods;
+        if (!Array.isArray(methods) || !methods.includes('generateContent')) {
+          return false;
+        }
+        const id = stripModelPrefix(entry.name);
+        return !NON_CHAT_PATTERNS.some((re) => re.test(id));
+      })
+      .map((entry) => {
+        const id = stripModelPrefix(entry.name);
+        const isPreview = PREVIEW_PATTERNS.some((re) => re.test(id));
+
+        return normalizeModelInfo({
+          id,
+          name: entry.displayName || id,
+          description: typeof entry.description === 'string' ? entry.description : '',
+          contextLength: Number.isFinite(entry.inputTokenLimit) ? entry.inputTokenLimit : null,
+          maxOutputTokens: Number.isFinite(entry.outputTokenLimit) ? entry.outputTokenLimit : null,
+          stability: isPreview ? 'preview' : 'stable',
+          recommended: !isPreview && /^gemini-/i.test(id),
+          supportsTemperature: true,
+          supportsMaxTokens: true
+        });
+      });
+
+    return sortDiscoveredModels(normalized);
+  }
+
+  buildRequest({
+    apiKey,
+    model,
+    messages,
+    systemPrompt = '',
+    temperature = null,
+    maxTokens = null
+  }) {
+    const cleanModel = stripModelPrefix(model);
+    const contents = [];
+
+    for (const msg of messages) {
+      if (!msg || !msg.content) continue;
+      if (msg.role !== 'user' && msg.role !== 'assistant') continue;
+      contents.push({
+        role: msg.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: String(msg.content) }]
+      });
+    }
+
+    const body = { contents };
+
+    if (systemPrompt && systemPrompt.trim()) {
+      body.systemInstruction = {
+        parts: [{ text: systemPrompt.trim() }]
+      };
+    }
+
+    const generationConfig = {};
+    if (typeof temperature === 'number' && Number.isFinite(temperature)) {
+      generationConfig.temperature = temperature;
+    }
+    if (typeof maxTokens === 'number' && Number.isFinite(maxTokens) && maxTokens > 0) {
+      generationConfig.maxOutputTokens = Math.round(maxTokens);
+    }
+    if (Object.keys(generationConfig).length > 0) {
+      body.generationConfig = generationConfig;
+    }
+
+    return {
+      url: `${GEMINI_BASE_URL}/models/${encodeURIComponent(cleanModel)}:generateContent`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body
+    };
+  }
+
+  parseResponse(data, requestedModel = '') {
+    if (data?.promptFeedback?.blockReason) {
+      throw new ProviderError(
+        `Gemini blocked the request (${data.promptFeedback.blockReason}).`,
+        {
+          providerId: this.id,
+          code: 'content_blocked',
+          details: data
+        }
+      );
+    }
+
+    const candidate = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+    const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+    const content = parts
+      .filter((part) => part && typeof part.text === 'string' && !part.thought)
+      .map((part) => part.text)
+      .join('\n');
+
+    if (!content.trim()) {
+      throw new ProviderError('Gemini returned an empty response.', {
+        providerId: this.id,
+        code: 'empty_response',
+        details: data
+      });
+    }
+
+    return {
+      content,
+      finishReason: candidate?.finishReason || 'STOP',
+      usage: data?.usageMetadata || null,
+      model: data?.modelVersion || stripModelPrefix(requestedModel)
+    };
+  }
+
+  normalizeError(status, body, fallbackMessage) {
+    const apiMessage = body?.error?.message || fallbackMessage;
+    if (status === 400 && /api key/i.test(apiMessage)) {
+      return new ProviderError(`Gemini API key rejected: ${apiMessage}`, {
+        providerId: this.id,
+        status: 401,
+        code: 'auth_error',
+        details: body
+      });
+    }
+    return super.normalizeError(status, body, apiMessage);
+  }
+}
