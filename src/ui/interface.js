@@ -4,6 +4,32 @@ import { SettingsView } from './settings.js';
 import { PanelWindowController } from './window.js';
 
 const HOST_ELEMENT_ID = 'turboai-extension-host';
+const ISOLATED_EVENTS = ['keydown', 'keyup', 'keypress', 'copy', 'cut', 'paste'];
+
+/**
+ * Stop keyboard and clipboard events from bubbling past the Shadow DOM panel
+ * to document-level listeners (e.g., Blockly.onKeyDown_ / scratch-gui) where
+ * Shadow DOM event retargeting breaks target input detection.
+ */
+export function attachKeyboardIsolation(element) {
+  if (!element || typeof element.addEventListener !== 'function') {
+    return () => {};
+  }
+
+  const stopBubble = (event) => {
+    event.stopPropagation();
+  };
+
+  for (const type of ISOLATED_EVENTS) {
+    element.addEventListener(type, stopBubble);
+  }
+
+  return () => {
+    for (const type of ISOLATED_EVENTS) {
+      element.removeEventListener(type, stopBubble);
+    }
+  };
+}
 
 /**
  * Top-level Shadow DOM UI shell for TurboAI.
@@ -35,6 +61,7 @@ export class TurboAIInterface {
     this._chatView = null;
     this._settingsView = null;
     this._windowController = null;
+    this._removeKeyboardIsolation = null;
     this._unsubscribers = [];
   }
 
@@ -178,6 +205,8 @@ export class TurboAIInterface {
     this._shadow.appendChild(this._panel);
     document.body.appendChild(this._host);
 
+    this._removeKeyboardIsolation = attachKeyboardIsolation(this._panel);
+
     this._windowController = new PanelWindowController({
       panelEl: this._panel,
       storage: this._storage
@@ -252,6 +281,8 @@ export class TurboAIInterface {
       unsub();
     }
     this._unsubscribers = [];
+    this._removeKeyboardIsolation?.();
+    this._removeKeyboardIsolation = null;
     this._windowController?.destroy();
     this._windowController = null;
     this._chatView?.destroy();

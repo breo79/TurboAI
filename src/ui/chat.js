@@ -96,8 +96,9 @@ export class ChatView {
         this._updateActionButtons();
       },
       onkeydown: (e) => {
-        if (e.key === 'Enter' && !e.shiftKey) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
+          e.stopPropagation();
           this._submitCurrentInput();
         }
       }
@@ -153,8 +154,8 @@ export class ChatView {
       this._events.on('chat:message', (msg) => {
         this._appendMessageNode(msg);
       }),
-      this._events.on('chat:stream-status', ({ id, phase }) => {
-        this._updatePlaceholderStatus(id, phase);
+      this._events.on('chat:stream-status', ({ id, phase, toolName }) => {
+        this._updatePlaceholderStatus(id, phase, toolName);
       }),
       this._events.on('chat:stream-delta', ({ id, content }) => {
         this._scheduleStreamRender(id, content);
@@ -289,6 +290,15 @@ export class ChatView {
     if (msg.meta?.teacherMode) {
       meta.appendChild(el('span', { className: 'ta-meta-tag', textContent: 'Teacher Mode' }));
     }
+    if (Array.isArray(msg.meta?.toolRuns) && msg.meta.toolRuns.length > 0) {
+      const okCount = msg.meta.toolRuns.filter((r) => r.ok).length;
+      meta.appendChild(
+        el('span', {
+          className: 'ta-meta-tag',
+          textContent: `${okCount}/${msg.meta.toolRuns.length} workspace action${msg.meta.toolRuns.length === 1 ? '' : 's'}`
+        })
+      );
+    }
     if (msg.meta?.stopped || msg.status === 'stopped') {
       meta.appendChild(
         el('span', { className: 'ta-meta-tag ta-meta-tag-stopped', textContent: 'Stopped' })
@@ -384,12 +394,18 @@ export class ChatView {
     return node;
   }
 
-  _updatePlaceholderStatus(id, phase) {
+  _updatePlaceholderStatus(id, phase, toolName = '') {
     const entry = this._messageNodes.get(id);
     if (!entry?.bubble) return;
     const label = entry.bubble.querySelector('.ta-stream-label');
     if (label) {
-      label.textContent = phase === 'thinking' ? 'Thinking...' : 'Connecting...';
+      if (phase === 'tools') {
+        label.textContent = toolName ? `Running ${toolName}...` : 'Working on workspace...';
+      } else if (phase === 'thinking') {
+        label.textContent = 'Thinking...';
+      } else {
+        label.textContent = 'Connecting...';
+      }
     }
   }
 

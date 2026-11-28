@@ -15,10 +15,14 @@ import {
 import { parseMarkdownBlocks, sanitizeUrl } from '../src/core/utils.js';
 import { MCPManager } from '../src/features/mcp.js';
 import { ProjectInspector } from '../src/features/project.js';
+import { ScratchKnowledge } from '../src/features/scratch-knowledge.js';
+import { WorkspaceToolRegistry } from '../src/features/tools.js';
+import { WorkspaceController } from '../src/features/workspace.js';
 import { GeminiProvider } from '../src/providers/gemini.js';
 import { OpenAIProvider } from '../src/providers/openai.js';
 import { OpenRouterProvider } from '../src/providers/openrouter.js';
 import { ProviderRegistry } from '../src/providers/provider.js';
+import { attachKeyboardIsolation } from '../src/ui/interface.js';
 import {
   PANEL_DEFAULT_WIDTH,
   PANEL_MIN_HEIGHT,
@@ -42,6 +46,447 @@ async function test(name, fn) {
   await fn();
   passed += 1;
   console.log(`  [PASS] ${name}`);
+}
+
+function createMockVmTarget(name, isStage = false) {
+  const _blocks = {};
+  const _scripts = [];
+
+  const blocks = {
+    _blocks,
+    _scripts,
+    createBlock(b) {
+      _blocks[b.id] = b;
+      if (b.topLevel && !_scripts.includes(b.id)) {
+        _scripts.push(b.id);
+      }
+    },
+    changeBlock({ id, element, name: fieldName, value }) {
+      const b = _blocks[id];
+      if (!b || element !== 'field' || !b.fields[fieldName]) return;
+      b.fields[fieldName].value = value;
+    },
+    moveBlock({ id, oldParent, oldInput, newParent, newInput, newCoordinate }) {
+      const b = _blocks[id];
+      if (!b) return;
+      if (newCoordinate) {
+        b.x = newCoordinate.x;
+        b.y = newCoordinate.y;
+      }
+      if (oldParent && _blocks[oldParent]) {
+        const p = _blocks[oldParent];
+        if (oldInput && p.inputs[oldInput]?.block === id) {
+          p.inputs[oldInput].block = p.inputs[oldInput].shadow || null;
+        } else if (p.next === id) {
+          p.next = null;
+        }
+        b.parent = null;
+      }
+      if (!newParent) {
+        b.topLevel = true;
+        b.parent = null;
+        if (!_scripts.includes(id)) _scripts.push(id);
+      } else {
+        b.topLevel = false;
+        const idx = _scripts.indexOf(id);
+        if (idx !== -1) _scripts.splice(idx, 1);
+        b.parent = newParent;
+        if (newInput) {
+          if (!_blocks[newParent].inputs[newInput]) {
+            _blocks[newParent].inputs[newInput] = { name: newInput, block: null, shadow: null };
+          }
+          _blocks[newParent].inputs[newInput].block = id;
+        } else {
+          _blocks[newParent].next = id;
+        }
+      }
+    },
+    deleteBlock(id) {
+      const b = _blocks[id];
+      if (!b) return;
+      if (b.next) blocks.deleteBlock(b.next);
+      for (const inp of Object.values(b.inputs || {})) {
+        if (inp.block) blocks.deleteBlock(inp.block);
+        if (inp.shadow && inp.shadow !== inp.block) blocks.deleteBlock(inp.shadow);
+      }
+      const idx = _scripts.indexOf(id);
+      if (idx !== -1) _scripts.splice(idx, 1);
+      delete _blocks[id];
+    },
+    resetCache() {}
+  };
+
+  return {
+    isStage,
+    isOriginal: true,
+    getName: () => name,
+    blocks,
+    sprite: { name, costumes: [{}] },
+    variables: {}
+  };
+}
+
+/**
+ * Simulates both Blockly's ScratchBlocks Workspace + VM target synchronization
+ * for verifying dual-backend workspace discovery, creation, editing & deletion.
+ */
+function createMockScratchEnvironment() {
+  const stage = createMockVmTarget('Stage', true);
+  const sprite1 = createMockVmTarget('Sprite1', false);
+  const vm = {
+    editingTarget: sprite1,
+    runtime: {
+      targets: [stage, sprite1],
+      _blockInfo: [
+        {
+          id: 'customExt',
+          name: 'Custom Ext',
+          blocks: [
+            {
+              info: {
+                opcode: 'ping',
+                blockType: 'command',
+                text: 'ping [HOST]',
+                arguments: { HOST: { type: 'string', defaultValue: 'localhost' } }
+              }
+            }
+          ]
+        }
+      ],
+      emitProjectChanged() {}
+    },
+    emitWorkspaceUpdate() {}
+  };
+
+  const blockDB = new Map();
+  let nextSeq = 1;
+
+  function makeConn(sourceBlock, kind, check = null, inputName = null) {
+    return {
+      sourceBlock_: sourceBlock,
+      kind,
+      check_: check,
+      inputName,
+      targetConnection: null,
+      getSourceBlock: () => sourceBlock,
+      targetBlock: () => sourceBlock && connTarget(conn),
+      canConnectWithReason_(other) {
+        if (!other) return 1;
+        if (other.sourceBlock_ === sourceBlock) return 2;
+        if (kind === 'next' && other.kind !== 'prev') return 3;
+        if (kind === 'statement' && other.kind !== 'prev') return 3;
+        if (kind === 'value' && other.kind !== 'output') return 3;
+        return 0;
+      },
+      connect(other) {
+        if (conn.targetConnection) {
+          const prevTarget = conn.targetConnection;
+          prevTarget.targetConnection = null;
+          conn.targetConnection = null;
+        }
+        if (other.targetConnection) {
+          other.targetConnection.targetConnection = null;
+        }
+        conn.targetConnection = other;
+        other.targetConnection = conn;
+        syncBlockToVm(sourceBlock);
+        syncBlockToVm(other.sourceBlock_);
+      }
+    };
+    function connTarget(c) {
+      return c.targetConnection ? c.targetConnection.sourceBlock_ : null;
+    }
+    var conn = {
+      sourceBlock_: sourceBlock,
+      kind,
+      check_: check,
+      inputName,
+      targetConnection: null,
+      getSourceBlock: () => sourceBlock,
+      targetBlock: () => (conn.targetConnection ? conn.targetConnection.sourceBlock_ : null),
+      canConnectWithReason_(other) {
+        if (!other) return 1;
+        if (other.sourceBlock_ === sourceBlock) return 2;
+        if (kind === 'next' && other.kind !== 'prev') return 3;
+        if (kind === 'statement' && other.kind !== 'prev') return 3;
+        if (kind === 'value' && other.kind !== 'output') return 3;
+        return 0;
+      },
+      connect(other) {
+        if (conn.targetConnection && conn.targetConnection !== other) {
+          conn.targetConnection.targetConnection = null;
+        }
+        if (other.targetConnection && other.targetConnection !== conn) {
+          other.targetConnection.targetConnection = null;
+        }
+        conn.targetConnection = other;
+        other.targetConnection = conn;
+        syncAllToVm();
+      }
+    };
+  }
+
+  function buildConn(sourceBlock, kind, check = null, inputName = null) {
+    const conn = {
+      sourceBlock_: sourceBlock,
+      kind,
+      check_: check,
+      inputName,
+      targetConnection: null,
+      getSourceBlock: () => sourceBlock,
+      targetBlock: () => (conn.targetConnection ? conn.targetConnection.sourceBlock_ : null),
+      canConnectWithReason_(other) {
+        if (!other) return 1;
+        if (other.sourceBlock_ === sourceBlock) return 2;
+        if ((kind === 'next' || kind === 'statement') && other.kind !== 'prev') return 3;
+        if (kind === 'value' && other.kind !== 'output') return 3;
+        return 0;
+      },
+      connect(other) {
+        if (conn.targetConnection && conn.targetConnection !== other) {
+          conn.targetConnection.targetConnection = null;
+        }
+        if (other.targetConnection && other.targetConnection !== conn) {
+          other.targetConnection.targetConnection = null;
+        }
+        conn.targetConnection = other;
+        other.targetConnection = conn;
+        syncAllToVm();
+      }
+    };
+    return conn;
+  }
+
+  function createBlocklyBlock(opcode, id = `blk_${nextSeq++}`, isShadow = false) {
+    const block = {
+      id,
+      type: opcode,
+      _shadow: isShadow,
+      _x: 0,
+      _y: 0,
+      previousConnection: null,
+      nextConnection: null,
+      outputConnection: null,
+      inputList: [],
+      isShadow: () => block._shadow,
+      setShadow(flag) {
+        block._shadow = Boolean(flag);
+      },
+      initSvg() {},
+      render() {},
+      moveBy(dx, dy) {
+        block._x += dx;
+        block._y += dy;
+        syncAllToVm();
+      },
+      getRelativeToSurfaceXY: () => ({ x: block._x, y: block._y }),
+      getParent: () => {
+        if (block.previousConnection?.targetConnection) {
+          return block.previousConnection.targetConnection.sourceBlock_;
+        }
+        if (block.outputConnection?.targetConnection) {
+          return block.outputConnection.targetConnection.sourceBlock_;
+        }
+        return null;
+      },
+      getNextBlock: () => block.nextConnection?.targetBlock() || null,
+      getInput: (name) => block.inputList.find((i) => i.name === name) || null,
+      getField: (name) => {
+        for (const inp of block.inputList) {
+          const f = inp.fieldRow.find((item) => item.name === name);
+          if (f) return f;
+        }
+        return null;
+      },
+      setFieldValue(val, name) {
+        const f = block.getField(name);
+        if (f) {
+          f.value_ = String(val);
+          syncAllToVm();
+        }
+      },
+      unplug(healStack = false) {
+        const parentConn = block.previousConnection?.targetConnection || block.outputConnection?.targetConnection;
+        const nextBlock = block.getNextBlock();
+        if (parentConn) {
+          parentConn.targetConnection = null;
+          if (block.previousConnection) block.previousConnection.targetConnection = null;
+          if (block.outputConnection) block.outputConnection.targetConnection = null;
+        }
+        if (healStack && parentConn && nextBlock?.previousConnection) {
+          if (block.nextConnection) block.nextConnection.targetConnection = null;
+          parentConn.connect(nextBlock.previousConnection);
+        }
+        syncAllToVm();
+      },
+      dispose(healStack = false) {
+        const nextBlock = block.getNextBlock();
+        block.unplug(healStack);
+        if (!healStack && nextBlock) {
+          nextBlock.dispose(false);
+        }
+        for (const inp of block.inputList) {
+          const child = inp.connection?.targetBlock();
+          if (child) {
+            if (!healStack || child.isShadow()) {
+              child.dispose(false);
+            } else {
+              child.unplug(false);
+            }
+          }
+        }
+        blockDB.delete(block.id);
+        syncAllToVm();
+      }
+    };
+
+    const addFieldRow = (name, defaultValue = '') => {
+      block.inputList.push({
+        name: undefined,
+        type: 5,
+        fieldRow: [{ name, value_: defaultValue, getValue() { return this.value_; } }]
+      });
+    };
+
+    if (opcode === 'event_whenflagclicked') {
+      block.nextConnection = buildConn(block, 'next');
+    } else if (opcode === 'control_forever') {
+      block.previousConnection = buildConn(block, 'prev');
+      block.inputList.push({
+        name: 'SUBSTACK',
+        type: 3,
+        fieldRow: [],
+        connection: buildConn(block, 'statement', null, 'SUBSTACK')
+      });
+    } else if (opcode === 'control_if') {
+      block.previousConnection = buildConn(block, 'prev');
+      block.nextConnection = buildConn(block, 'next');
+      block.inputList.push({
+        name: 'CONDITION',
+        type: 1,
+        fieldRow: [],
+        connection: buildConn(block, 'value', ['Boolean'], 'CONDITION')
+      });
+      block.inputList.push({
+        name: 'SUBSTACK',
+        type: 3,
+        fieldRow: [],
+        connection: buildConn(block, 'statement', null, 'SUBSTACK')
+      });
+    } else if (opcode === 'motion_turnleft' || opcode === 'motion_turnright' || opcode === 'motion_movesteps') {
+      const inpName = opcode === 'motion_movesteps' ? 'STEPS' : 'DEGREES';
+      block.previousConnection = buildConn(block, 'prev');
+      block.nextConnection = buildConn(block, 'next');
+      block.inputList.push({
+        name: inpName,
+        type: 1,
+        fieldRow: [],
+        connection: buildConn(block, 'value', null, inpName)
+      });
+    } else if (opcode === 'motion_setrotationstyle') {
+      block.previousConnection = buildConn(block, 'prev');
+      block.nextConnection = buildConn(block, 'next');
+      addFieldRow('STYLE', 'left-right');
+    } else if (opcode === 'math_number') {
+      block.outputConnection = buildConn(block, 'output', ['Number']);
+      addFieldRow('NUM', '15');
+    } else if (opcode === 'motion_xposition') {
+      block.outputConnection = buildConn(block, 'output', ['Number']);
+    } else if (opcode === 'sensing_mousedown') {
+      block.outputConnection = buildConn(block, 'output', ['Boolean']);
+    }
+
+    return block;
+  }
+
+  function syncBlockToVm(b) {
+    const parent = b.getParent();
+    const next = b.getNextBlock();
+    const fields = {};
+    const inputs = {};
+    for (const inp of b.inputList) {
+      for (const f of inp.fieldRow || []) {
+        if (f?.name) fields[f.name] = { name: f.name, value: f.value_ };
+      }
+      if (inp.name && inp.connection) {
+        const target = inp.connection.targetBlock();
+        inputs[inp.name] = {
+          name: inp.name,
+          block: target ? target.id : null,
+          shadow: target?.isShadow() ? target.id : null
+        };
+      }
+    }
+    vm.editingTarget.blocks.createBlock({
+      id: b.id,
+      opcode: b.type,
+      fields,
+      inputs,
+      next: next ? next.id : null,
+      parent: parent ? parent.id : null,
+      topLevel: !parent,
+      shadow: b.isShadow(),
+      x: !parent ? b._x : undefined,
+      y: !parent ? b._y : undefined
+    });
+  }
+
+  function syncAllToVm() {
+    const blocks = vm.editingTarget.blocks;
+    for (const key of Object.keys(blocks._blocks)) delete blocks._blocks[key];
+    blocks._scripts.length = 0;
+    for (const b of blockDB.values()) {
+      syncBlockToVm(b);
+    }
+  }
+
+  // Flyout prototype blocks for runtime discovery test
+  const flyoutTurnLeft = createBlocklyBlock('motion_turnleft', 'flyout_turnleft', false);
+  const flyoutShadow = createBlocklyBlock('math_number', 'flyout_shadow_num', true);
+  flyoutTurnLeft.getInput('DEGREES').connection.targetConnection = flyoutShadow.outputConnection;
+  flyoutShadow.outputConnection.targetConnection = flyoutTurnLeft.getInput('DEGREES').connection;
+
+  const flyoutFlag = createBlocklyBlock('event_whenflagclicked', 'flyout_flag', false);
+  const flyoutForever = createBlocklyBlock('control_forever', 'flyout_forever', false);
+
+  const flyoutWorkspace = {
+    getTopBlocks: () => [flyoutFlag, flyoutForever, flyoutTurnLeft]
+  };
+
+  const workspace = {
+    newBlock(opcode) {
+      const b = createBlocklyBlock(opcode);
+      blockDB.set(b.id, b);
+      syncAllToVm();
+      return b;
+    },
+    getBlockById: (id) => blockDB.get(id) || null,
+    getTopBlocks: () => [...blockDB.values()].filter((b) => !b.getParent()),
+    getAllBlocks: () => [...blockDB.values()],
+    getFlyout: () => ({ getWorkspace: () => flyoutWorkspace })
+  };
+
+  const ScratchBlocks = {
+    Blocks: {
+      event_whenflagclicked: {},
+      control_forever: {},
+      control_if: {},
+      motion_turnleft: {},
+      motion_turnright: {},
+      motion_movesteps: {},
+      motion_setrotationstyle: {},
+      motion_xposition: {},
+      sensing_mousedown: {},
+      math_number: {}
+    },
+    Events: {
+      setGroup() {},
+      fireNow_() {}
+    },
+    getMainWorkspace: () => workspace
+  };
+
+  return { vm, stage, sprite1, ScratchBlocks, workspace };
 }
 
 function createMemoryStorage() {
@@ -820,6 +1265,415 @@ async function run() {
     assert.ok(clampedTiny.height <= tinyVp.height);
     assert.ok(clampedTiny.x >= 0);
     assert.ok(clampedTiny.y >= 0);
+  });
+
+  // 11. Milestone 3A — Shadow DOM Keyboard Isolation Fix
+  await test('attachKeyboardIsolation stops keydown/clipboard bubbling to Blockly without blocking Backspace/Delete', () => {
+    const listeners = new Map();
+    const mockPanel = {
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = listeners.get(type) || [];
+        listeners.set(type, arr.filter((item) => item !== fn));
+      },
+      dispatch(event) {
+        for (const fn of listeners.get(event.type) || []) {
+          fn(event);
+        }
+      }
+    };
+
+    const cleanup = attachKeyboardIsolation(mockPanel);
+    let blocklyIntercepted = false;
+
+    for (const key of ['Backspace', 'Delete', 'ArrowLeft', 'Enter', 'c', 'v', 'x']) {
+      const event = {
+        type: key === 'c' ? 'copy' : key === 'v' ? 'paste' : key === 'x' ? 'cut' : 'keydown',
+        key,
+        stopped: false,
+        defaultPrevented: false,
+        stopPropagation() {
+          this.stopped = true;
+        },
+        preventDefault() {
+          this.defaultPrevented = true;
+        }
+      };
+
+      mockPanel.dispatch(event);
+      // Simulate document-level Blockly.onKeyDown_ only running if propagation was NOT stopped
+      if (!event.stopped) {
+        blocklyIntercepted = true;
+      }
+
+      assert.equal(event.stopped, true, `Event "${event.type}:${key}" must stop propagation at Shadow DOM panel`);
+      assert.equal(event.defaultPrevented, false, `Event "${event.type}:${key}" must NOT be prevented by isolation`);
+    }
+
+    assert.equal(blocklyIntercepted, false);
+    cleanup();
+    assert.equal((listeners.get('keydown') || []).length, 0);
+  });
+
+  // 12. Runtime block discovery & Scratch programming knowledge
+  await test('ScratchKnowledge discovers blocks from runtime flyout, VM extensions, and verified fallback while rejecting invalid opcodes', () => {
+    const env = createMockScratchEnvironment();
+    const knowledge = new ScratchKnowledge({
+      getBlockly: () => env.ScratchBlocks,
+      getVm: () => env.vm
+    });
+
+    const turnLeft = knowledge.discoverBlock('motion_turnleft');
+    assert.equal(turnLeft.source, 'runtime-flyout');
+    assert.equal(turnLeft.hasPrevious, true);
+    assert.equal(turnLeft.hasNext, true);
+    assert.equal(turnLeft.inputs[0].name, 'DEGREES');
+    assert.equal(turnLeft.inputs[0].shadow.opcode, 'math_number');
+
+    const forever = knowledge.discoverBlock('control_forever');
+    assert.equal(forever.source, 'runtime-flyout');
+    assert.equal(forever.hasNext, false);
+    assert.equal(forever.inputs[0].type, 'statement');
+
+    const extBlock = knowledge.discoverBlock('customExt_ping');
+    assert.equal(extBlock.source, 'vm-extension');
+    assert.equal(extBlock.inputs[0].name, 'HOST');
+
+    // Verified fallback works even if Blockly is unmounted
+    const headlessKnowledge = new ScratchKnowledge({ getBlockly: () => null, getVm: () => null });
+    const fallbackFlag = headlessKnowledge.discoverBlock('event_whenflagclicked');
+    assert.equal(fallbackFlag.source, 'verified-fallback');
+    assert.equal(fallbackFlag.shape, 'hat');
+
+    assert.equal(knowledge.discoverBlock('nonexistent_made_up_opcode'), null);
+  });
+
+  // 13. Workspace inspection, creation, editing, connection validation & deletion (Blockly + VM fallback)
+  await test('WorkspaceController supports Blockly inspection, creation, editing, connection checks, and stack-healing deletion', async () => {
+    const env = createMockScratchEnvironment();
+    const storage = new StorageService(createMemoryStorage());
+    const settings = new SettingsManager({ storage, events: new EventBus() });
+    const knowledge = new ScratchKnowledge({ getBlockly: () => env.ScratchBlocks, getVm: () => env.vm });
+    const controller = new WorkspaceController({ knowledge, settings, getVm: () => env.vm });
+
+    // Create unrelated script to verify it is preserved
+    const unrelated = await controller.createBlock({ opcode: 'motion_setrotationstyle', fields: { STYLE: 'don\'t rotate' } });
+    assert.equal(unrelated.ok, true);
+    assert.equal(unrelated.block.fields.STYLE, 'don\'t rotate');
+
+    // Create main stack: flag -> move(10) -> turnright(15)
+    const flag = await controller.createBlock({ opcode: 'event_whenflagclicked' });
+    const move = await controller.createBlock({
+      opcode: 'motion_movesteps',
+      inputs: { STEPS: 25 },
+      parentBlockId: flag.blockId,
+      connectionType: 'next'
+    });
+    const turn = await controller.createBlock({
+      opcode: 'motion_turnright',
+      inputs: { DEGREES: 90 },
+      parentBlockId: move.blockId,
+      connectionType: 'next'
+    });
+    assert.equal(flag.ok && move.ok && turn.ok, true);
+    assert.equal(move.block.inputs.STEPS.shadow.fields.NUM, '25');
+
+    // Edit field and literal input
+    const fieldRes = await controller.setBlockField({
+      blockId: unrelated.blockId,
+      fieldName: 'STYLE',
+      value: 'all around'
+    });
+    assert.equal(fieldRes.ok, true);
+    assert.equal(fieldRes.value, 'all around');
+
+    const inputRes = await controller.setBlockInput({
+      blockId: turn.blockId,
+      inputName: 'DEGREES',
+      value: 30
+    });
+    assert.equal(inputRes.ok, true);
+    assert.equal(inputRes.input.shadow.fields.NUM, '30');
+
+    // Connection validation: attaching a block after control_forever must fail cleanly
+    const forever = await controller.createBlock({ opcode: 'control_forever' });
+    const badAfterForever = await controller.createBlock({
+      opcode: 'motion_movesteps',
+      parentBlockId: forever.blockId,
+      connectionType: 'next'
+    });
+    assert.equal(badAfterForever.ok, false);
+    assert.match(badAfterForever.error, /no next connection/i);
+
+    // Connection validation: attaching hat block below command block must fail cleanly
+    const badHatBelow = await controller.connectBlocks({
+      parentBlockId: turn.blockId,
+      childBlockId: flag.blockId,
+      connectionType: 'next'
+    });
+    assert.equal(badHatBelow.ok, false);
+
+    // Boolean vs non-boolean value connection check
+    const ifBlk = await controller.createBlock({ opcode: 'control_if' });
+    const xpos = await controller.createBlock({ opcode: 'motion_xposition' });
+    const mdown = await controller.createBlock({ opcode: 'sensing_mousedown' });
+    const badBool = await controller.connectBlocks({
+      parentBlockId: ifBlk.blockId,
+      childBlockId: xpos.blockId,
+      connectionType: 'boolean',
+      inputName: 'CONDITION'
+    });
+    assert.equal(badBool.ok, false);
+    assert.match(badBool.error, /Boolean/i);
+
+    const goodBool = await controller.connectBlocks({
+      parentBlockId: ifBlk.blockId,
+      childBlockId: mdown.blockId,
+      connectionType: 'boolean',
+      inputName: 'CONDITION'
+    });
+    assert.equal(goodBool.ok, true);
+
+    // Delete middle block (`move`) with deleteSubtree=false -> heals stack (flag.next === turn)
+    const delMid = await controller.deleteBlock({ blockId: move.blockId, deleteSubtree: false });
+    assert.equal(delMid.ok, true);
+    const missingCheck = await controller.inspectBlock({ blockId: move.blockId });
+    assert.equal(missingCheck.ok, false);
+
+    const scriptCheck = await controller.inspectScript({ rootBlockId: flag.blockId });
+    assert.equal(scriptCheck.ok, true);
+    assert.equal(scriptCheck.tree.nextId, turn.blockId);
+
+    // Unrelated script remained intact
+    const wsSummary = await controller.inspectWorkspace();
+    assert.equal(wsSummary.ok, true);
+    assert.ok(wsSummary.scripts.some((s) => s.rootBlockId === unrelated.blockId));
+  });
+
+  await test('WorkspaceController VM fallback works when Blockly is unavailable', async () => {
+    const env = createMockScratchEnvironment();
+    const storage = new StorageService(createMemoryStorage());
+    const settings = new SettingsManager({ storage, events: new EventBus() });
+    const knowledge = new ScratchKnowledge({ getBlockly: () => null, getVm: () => env.vm });
+    const controller = new WorkspaceController({ knowledge, settings, getVm: () => env.vm });
+
+    const flag = await controller.createBlock({ opcode: 'event_whenflagclicked' });
+    const forever = await controller.createBlock({
+      opcode: 'control_forever',
+      parentBlockId: flag.blockId,
+      connectionType: 'next'
+    });
+    const turn = await controller.createBlock({
+      opcode: 'motion_turnleft',
+      inputs: { DEGREES: 45 },
+      parentBlockId: forever.blockId,
+      connectionType: 'statement',
+      inputName: 'SUBSTACK'
+    });
+
+    assert.equal(flag.ok && forever.ok && turn.ok, true);
+    const ws = await controller.inspectWorkspace();
+    assert.equal(ws.backend, 'vm');
+    assert.equal(ws.scriptCount, 1);
+    assert.ok(ws.scripts[0].summary.includes('motion_turnleft (DEGREES=45)'));
+
+    const del = await controller.deleteBlock({ blockId: flag.blockId, deleteSubtree: true });
+    assert.equal(del.ok, true);
+    const wsAfter = await controller.inspectWorkspace();
+    assert.equal(wsAfter.blockCount, 0);
+  });
+
+  // 14. Teacher Mode enforcement & invalid operation handling
+  await test('Teacher Mode omits mutating tools and blocks every mutation at both registry and workspace layers', async () => {
+    const env = createMockScratchEnvironment();
+    const storage = new StorageService(createMemoryStorage());
+    const settings = new SettingsManager({ storage, events: new EventBus() });
+    const knowledge = new ScratchKnowledge({ getBlockly: () => env.ScratchBlocks, getVm: () => env.vm });
+    const controller = new WorkspaceController({ knowledge, settings, getVm: () => env.vm });
+    const registry = new WorkspaceToolRegistry({ knowledge, workspace: controller, settings });
+
+    // Seed one block while Teacher Mode is OFF
+    const seeded = await controller.createBlock({ opcode: 'event_whenflagclicked' });
+    assert.equal(seeded.ok, true);
+
+    settings.setTeacherMode(true);
+    const advertisedNames = registry.getToolsForAssistant().map((t) => t.name);
+    assert.deepEqual(advertisedNames, [
+      'discover_blocks',
+      'inspect_workspace',
+      'inspect_script',
+      'inspect_block'
+    ]);
+
+    // Read-only tools succeed in Teacher Mode
+    const readWs = await registry.executeTool('inspect_workspace', {});
+    assert.equal(readWs.ok, true);
+    const readDisc = await registry.executeTool('discover_blocks', { opcode: 'motion_turnleft' });
+    assert.equal(readDisc.ok, true);
+
+    // Every mutating tool is blocked at registry AND directly at WorkspaceController
+    const mutatingCalls = [
+      ['create_block', { opcode: 'motion_movesteps' }],
+      ['set_block_field', { blockId: seeded.blockId, fieldName: 'X', value: '1' }],
+      ['set_block_input', { blockId: seeded.blockId, inputName: 'STEPS', value: 5 }],
+      ['connect_blocks', { parentBlockId: seeded.blockId, childBlockId: seeded.blockId, connectionType: 'next' }],
+      ['delete_block', { blockId: seeded.blockId }]
+    ];
+    for (const [toolName, args] of mutatingCalls) {
+      const res = await registry.executeTool(toolName, args);
+      assert.equal(res.ok, false);
+      assert.equal(res.blockedByTeacherMode, true);
+    }
+
+    const directBlock = await controller.createBlock({ opcode: 'motion_movesteps' });
+    assert.equal(directBlock.ok, false);
+    assert.equal(directBlock.blockedByTeacherMode, true);
+
+    // Invalid operations return structured errors
+    settings.setTeacherMode(false);
+    const unknownTool = await registry.executeTool('eval_js', { code: 'alert(1)' });
+    assert.equal(unknownTool.ok, false);
+    const missingArg = await registry.executeTool('create_block', {});
+    assert.equal(missingArg.ok, false);
+    const badTarget = await controller.inspectWorkspace({ targetName: 'DoesNotExist' });
+    assert.equal(badTarget.ok, false);
+  });
+
+  // 15. End-to-End Acceptance Test: Green Flag -> Forever -> Turn Counterclockwise 45 Degrees
+  await test('Acceptance Test: natural-language request builds verified Green Flag -> Forever -> Turn Left 45 script', async () => {
+    const env = createMockScratchEnvironment();
+    const storage = new StorageService(createMemoryStorage());
+    const events = new EventBus();
+    const settings = new SettingsManager({ storage, events });
+    settings.setApiKey('sk-accept', 'openai');
+    settings.setSelectedModel('gpt-4o', 'openai');
+
+    const knowledge = new ScratchKnowledge({ getBlockly: () => env.ScratchBlocks, getVm: () => env.vm });
+    const controller = new WorkspaceController({ knowledge, settings, getVm: () => env.vm });
+    const toolRegistry = new WorkspaceToolRegistry({ knowledge, workspace: controller, settings });
+
+    // Track real IDs created dynamically during the tool loop
+    let step = 0;
+    let flagId = null;
+    let foreverId = null;
+    let turnId = null;
+
+    events.on('chat:tool-event', ({ toolName, result }) => {
+      if (toolName === 'create_block' && result.ok) {
+        if (result.block.opcode === 'event_whenflagclicked') flagId = result.blockId;
+        if (result.block.opcode === 'control_forever') foreverId = result.blockId;
+        if (result.block.opcode === 'motion_turnleft') turnId = result.blockId;
+      }
+    });
+
+    const mock = createMockFetch([
+      {
+        match: (url) => url.endsWith('/v1/chat/completions'),
+        respond: (_url, opts) => {
+          const payload = JSON.parse(opts.body);
+          assert.ok(Array.isArray(payload.tools) && payload.tools.length === 9);
+          step += 1;
+
+          if (step === 1) {
+            return {
+              stream: createSSEStream([
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"discover_blocks","arguments":"{\\"search\\":\\"turn\\"}"}}]}}]}\n\n',
+                'data: [DONE]\n\n'
+              ])
+            };
+          }
+          if (step === 2) {
+            return {
+              stream: createSSEStream([
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"create_block","arguments":"{\\"opcode\\":\\"event_whenflagclicked\\"}"}}]}}]}\n\n',
+                'data: [DONE]\n\n'
+              ])
+            };
+          }
+          if (step === 3) {
+            const args = JSON.stringify({
+              opcode: 'control_forever',
+              parentBlockId: flagId,
+              connectionType: 'next'
+            });
+            return {
+              stream: createSSEStream([
+                `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c3","function":{"name":"create_block","arguments":${JSON.stringify(args)}}}]}}]}\n\n`,
+                'data: [DONE]\n\n'
+              ])
+            };
+          }
+          if (step === 4) {
+            const args = JSON.stringify({
+              opcode: 'motion_turnleft',
+              inputs: { DEGREES: 45 },
+              parentBlockId: foreverId,
+              connectionType: 'statement',
+              inputName: 'SUBSTACK'
+            });
+            return {
+              stream: createSSEStream([
+                `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c4","function":{"name":"create_block","arguments":${JSON.stringify(args)}}}]}}]}\n\n`,
+                'data: [DONE]\n\n'
+              ])
+            };
+          }
+          if (step === 5) {
+            const args = JSON.stringify({ rootBlockId: flagId });
+            return {
+              stream: createSSEStream([
+                `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c5","function":{"name":"inspect_script","arguments":${JSON.stringify(args)}}}]}}]}\n\n`,
+                'data: [DONE]\n\n'
+              ])
+            };
+          }
+          return {
+            stream: createSSEStream([
+              'data: {"choices":[{"delta":{"content":"Done! Created a Green Flag -> Forever -> Turn Left 45 degrees script in Sprite1."},"finish_reason":"stop"}]}\n\n',
+              'data: [DONE]\n\n'
+            ])
+          };
+        }
+      }
+    ]);
+
+    const registry = new ProviderRegistry([new OpenAIProvider({ fetchFn: mock.fn })]);
+    const engine = new AssistantEngine({
+      settings,
+      providers: registry,
+      events,
+      toolRegistry
+    });
+
+    const reply = await engine.sendMessage(
+      'Make it so that when the green flag is clicked, the sprite forever rotates 45 degrees counterclockwise.'
+    );
+
+    assert.equal(reply.role, 'assistant');
+    assert.equal(reply.status, 'complete');
+    assert.equal(reply.meta.toolRuns.length, 5);
+    assert.ok(reply.meta.toolRuns.every((r) => r.ok));
+
+    // Verify actual Blockly workspace & synced VM block hierarchy
+    const inspected = await controller.inspectScript({ rootBlockId: flagId });
+    assert.equal(inspected.ok, true);
+    assert.equal(inspected.tree.opcode, 'event_whenflagclicked');
+    assert.equal(inspected.tree.next.opcode, 'control_forever');
+    const innerTurn = inspected.tree.next.inputs.SUBSTACK.block;
+    assert.equal(innerTurn.opcode, 'motion_turnleft');
+    assert.equal(innerTurn.inputs.DEGREES.shadow.opcode, 'math_number');
+    assert.equal(innerTurn.inputs.DEGREES.shadow.fields.NUM, '45');
+
+    // Confirm synced VM blocks match
+    const vmBlocks = env.sprite1.blocks._blocks;
+    assert.equal(vmBlocks[flagId].opcode, 'event_whenflagclicked');
+    assert.equal(vmBlocks[flagId].next, foreverId);
+    assert.equal(vmBlocks[foreverId].inputs.SUBSTACK.block, turnId);
+    const degShadowId = vmBlocks[turnId].inputs.DEGREES.shadow;
+    assert.equal(vmBlocks[degShadowId].fields.NUM.value, '45');
   });
 
   console.log(`\nAll ${passed} verification tests passed.`);

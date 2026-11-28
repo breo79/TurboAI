@@ -2,7 +2,10 @@ import { safeJsonParse } from '../core/utils.js';
 import {
   AIProvider,
   ProviderError,
+  extractOpenAIStreamToolDeltas,
+  formatOpenAICompatibleMessages,
   normalizeModelInfo,
+  normalizeOpenAIToolCalls,
   sortDiscoveredModels
 } from './provider.js';
 
@@ -88,30 +91,27 @@ export class OpenRouterProvider extends AIProvider {
     systemPrompt = '',
     temperature = null,
     maxTokens = null,
-    modelInfo = null
+    modelInfo = null,
+    tools = null
   }) {
-    const formattedMessages = [];
-    if (systemPrompt && systemPrompt.trim()) {
-      formattedMessages.push({
-        role: 'system',
-        content: systemPrompt.trim()
-      });
-    }
-
-    for (const msg of messages) {
-      if (!msg || !msg.content) continue;
-      if (msg.role === 'user' || msg.role === 'assistant') {
-        formattedMessages.push({
-          role: msg.role,
-          content: String(msg.content)
-        });
-      }
-    }
+    const formattedMessages = formatOpenAICompatibleMessages(messages, systemPrompt, 'system');
 
     const body = {
       model,
       messages: formattedMessages
     };
+
+    if (Array.isArray(tools) && tools.length > 0) {
+      body.tools = tools.map((t) => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters || { type: 'object', properties: {} }
+        }
+      }));
+      body.tool_choice = 'auto';
+    }
 
     const supportsTemp = modelInfo ? modelInfo.supportsTemperature : true;
     if (supportsTemp && typeof temperature === 'number' && Number.isFinite(temperature)) {
@@ -187,9 +187,11 @@ export class OpenRouterProvider extends AIProvider {
     }
 
     const textDelta = typeof choice?.delta?.content === 'string' ? choice.delta.content : '';
+    const toolCallDeltas = extractOpenAIStreamToolDeltas(choice?.delta?.tool_calls);
 
     return {
       textDelta,
+      toolCallDeltas,
       finishReason: choice?.finish_reason || null,
       model: parsed.model || null,
       usage: parsed.usage || null,
@@ -200,8 +202,9 @@ export class OpenRouterProvider extends AIProvider {
   parseResponse(data, requestedModel = '') {
     const choice = Array.isArray(data?.choices) ? data.choices[0] : null;
     const content = typeof choice?.message?.content === 'string' ? choice.message.content : '';
+    const toolCalls = normalizeOpenAIToolCalls(choice?.message?.tool_calls);
 
-    if (!content.trim()) {
+    if (!content.trim() && toolCalls.length === 0) {
       throw new ProviderError('OpenRouter returned an empty response.', {
         providerId: this.id,
         code: 'empty_response',
@@ -213,7 +216,8 @@ export class OpenRouterProvider extends AIProvider {
       content,
       finishReason: choice?.finish_reason || 'stop',
       usage: data?.usage || null,
-      model: data?.model || requestedModel
+      model: data?.model || requestedModel,
+      toolCalls
     };
   }
 

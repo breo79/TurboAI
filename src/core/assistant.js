@@ -1,3 +1,4 @@
+import { SCRATCH_PROGRAMMING_GUIDE } from '../features/scratch-knowledge.js';
 import { generateId, nowMs } from './utils.js';
 
 /**
@@ -40,10 +41,12 @@ export function buildBasePersonalityInstructions({ allowSwearing = true } = {}) 
 
 export const INTERACTION_MODES = Object.freeze({
   normal: () => [
-    'Interaction Mode: Normal Assistant',
-    '- Help the user brainstorm, design, debug, and understand their Scratch/TurboWarp project.',
-    '- Direct automated project editing is not enabled in this session; if you suggest changes, present clear Scratch block steps or code examples and explain what they do.',
-    '- Any future project-modifying actions require explicit user authorization.'
+    'Interaction Mode: Normal Assistant (Workspace Tools Enabled)',
+    '- Help the user brainstorm, design, explain, debug, and build Scratch/TurboWarp projects.',
+    '- When the user asks you to create, inspect, edit, connect, or delete blocks in the project, use the workspace tools (discover_blocks, inspect_workspace, inspect_script, inspect_block, create_block, set_block_field, set_block_input, connect_blocks, delete_block) instead of guessing opcodes or giving only pseudocode.',
+    '- Always inspect or discover block schemas first if unsure, build the requested block hierarchy accurately, and verify the finished script with inspect_script.',
+    '- If a deletion request is ambiguous or could affect multiple scripts, ask the user for clarification before deleting.',
+    '- Never claim a block edit or connection succeeded unless the tool call returned ok: true.'
   ].join('\n'),
 
   teacher: () => [
@@ -55,7 +58,7 @@ export const INTERACTION_MODES = Object.freeze({
     '  3. WHY the change is necessary and the underlying programming concept.',
     '- Provide clear block or code examples, useful tips, common pitfalls/warnings, and break complicated tasks into understandable step-by-step instructions.',
     '- Encourage the user to attempt the changes themselves.',
-    '- STRICT RESTRICTIONS: Do NOT directly edit project blocks, do NOT create, delete, or modify sprites or costumes, do NOT automatically rewrite project code, and do NOT execute project-changing actions on the user\'s behalf. Read-only inspection, explanation, and example snippets are allowed.'
+    '- STRICT RESTRICTIONS: Do NOT directly edit project blocks, do NOT create, delete, or modify sprites or costumes, do NOT automatically rewrite project code, and do NOT execute project-changing actions on the user\'s behalf. Read-only inspection (discover_blocks, inspect_workspace, inspect_script, inspect_block), explanation, and example snippets are allowed.'
   ].join('\n')
 });
 
@@ -99,6 +102,7 @@ export function buildSystemPrompt({
   const sections = [
     buildBasePersonalityInstructions({ allowSwearing }),
     INTERACTION_MODES[modeKey](),
+    SCRATCH_PROGRAMMING_GUIDE,
     buildProjectContextInstructions(projectContext),
     buildProviderCompatibilityInstructions({ provider, modelInfo })
   ].filter(Boolean);
@@ -133,16 +137,28 @@ export function summarizeTimings(t = {}) {
   };
 }
 
+const MAX_TOOL_ROUNDS = 8;
+
+function isUnsupportedToolsError(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    err?.status === 400 &&
+    (msg.includes('tool') || msg.includes('function')) &&
+    (msg.includes('not support') || msg.includes('unsupported') || msg.includes('not enabled'))
+  );
+}
+
 /**
  * Coordinates conversation history, system prompt composition, model discovery,
- * and streaming chat requests across providers.
+ * workspace tool execution loops, and streaming chat requests across providers.
  */
 export class AssistantEngine {
-  constructor({ settings, providers, events, projectInspector = null } = {}) {
+  constructor({ settings, providers, events, projectInspector = null, toolRegistry = null } = {}) {
     this._settings = settings;
     this._providers = providers;
     this._events = events;
     this._projectInspector = projectInspector;
+    this._toolRegistry = toolRegistry;
     this._messages = [];
     this._abortController = null;
     this._generating = false;
@@ -353,7 +369,8 @@ export class AssistantEngine {
         usage: null,
         stopped: false,
         interrupted: false,
-        timings: null
+        timings: null,
+        toolRuns: []
       }
     };
 
@@ -366,67 +383,156 @@ export class AssistantEngine {
     this._events?.emit('chat:loading', { loading: true, messageId: assistantMsg.id });
 
     try {
-      const contextMessages = this.getContextMessages();
+      const turnMessages = this.getContextMessages();
       const systemPrompt = this.getSystemPrompt({ includeProjectContext });
+      let activeTools = this._toolRegistry ? this._toolRegistry.getToolsForAssistant() : null;
+      if (Array.isArray(activeTools) && activeTools.length === 0) {
+        activeTools = null;
+      }
       timings.preparedAt = nowMs();
 
-      const requestParams = {
-        apiKey,
-        model: modelId,
-        messages: contextMessages,
-        systemPrompt,
-        temperature: this._settings.getTemperature(),
-        maxTokens: this._settings.getMaxTokens(),
-        modelInfo,
-        signal: this._abortController.signal
+      const executeModelTurn = async (messagesForTurn, toolsForTurn) => {
+        const requestParams = {
+          apiKey,
+          model: modelId,
+          messages: messagesForTurn,
+          systemPrompt,
+          temperature: this._settings.getTemperature(),
+          maxTokens: this._settings.getMaxTokens(),
+          modelInfo,
+          tools: toolsForTurn,
+          signal: this._abortController.signal
+        };
+
+        if (!stream) {
+          if (timings.networkStartAt === null) timings.networkStartAt = nowMs();
+          return provider.chat(requestParams);
+        }
+
+        return provider.chatStream({
+          ...requestParams,
+          onNetworkStart: () => {
+            if (runId !== this._activeRunId) return;
+            if (timings.networkStartAt === null) {
+              timings.networkStartAt = nowMs();
+            }
+          },
+          onFirstByte: () => {
+            if (runId !== this._activeRunId) return;
+            if (timings.firstByteAt === null) {
+              timings.firstByteAt = nowMs();
+            }
+          },
+          onThinking: () => {
+            if (runId !== this._activeRunId) return;
+            this._events?.emit('chat:stream-status', {
+              id: assistantMsg.id,
+              phase: 'thinking'
+            });
+          },
+          onDelta: (delta) => {
+            if (runId !== this._activeRunId) return;
+            if (timings.firstTextAt === null && delta) {
+              timings.firstTextAt = nowMs();
+            }
+            assistantMsg.content += delta;
+            this._events?.emit('chat:stream-delta', {
+              id: assistantMsg.id,
+              delta,
+              content: assistantMsg.content
+            });
+          }
+        });
       };
 
-      const result = stream
-        ? await provider.chatStream({
-            ...requestParams,
-            onNetworkStart: () => {
-              if (runId !== this._activeRunId) return;
-              timings.networkStartAt = nowMs();
-            },
-            onFirstByte: () => {
-              if (runId !== this._activeRunId) return;
-              if (timings.firstByteAt === null) {
-                timings.firstByteAt = nowMs();
-              }
-            },
-            onThinking: () => {
-              if (runId !== this._activeRunId) return;
-              this._events?.emit('chat:stream-status', {
-                id: assistantMsg.id,
-                phase: 'thinking'
-              });
-            },
-            onDelta: (delta) => {
-              if (runId !== this._activeRunId) return;
-              if (timings.firstTextAt === null && delta) {
-                timings.firstTextAt = nowMs();
-              }
-              assistantMsg.content += delta;
-              this._events?.emit('chat:stream-delta', {
-                id: assistantMsg.id,
-                delta,
-                content: assistantMsg.content
-              });
-            }
-          })
-        : await (() => {
-            timings.networkStartAt = nowMs();
-            return provider.chat(requestParams);
-          })();
+      let result = null;
+      let round = 0;
 
-      if (runId !== this._activeRunId) {
-        return assistantMsg;
+      while (round < MAX_TOOL_ROUNDS) {
+        round += 1;
+        try {
+          result = await executeModelTurn(turnMessages, activeTools);
+        } catch (turnErr) {
+          if (activeTools && isUnsupportedToolsError(turnErr)) {
+            activeTools = null;
+            result = await executeModelTurn(turnMessages, null);
+          } else {
+            throw turnErr;
+          }
+        }
+
+        if (runId !== this._activeRunId) {
+          return assistantMsg;
+        }
+
+        const toolCalls = Array.isArray(result?.toolCalls) ? result.toolCalls : [];
+        if (toolCalls.length === 0 || !this._toolRegistry) {
+          break;
+        }
+
+        // Preserve any text streamed before tool calls and append tool-call turn
+        const roundContent = result.content || '';
+        if (!stream && roundContent) {
+          assistantMsg.content += roundContent;
+        }
+
+        turnMessages.push({
+          role: 'assistant',
+          content: roundContent,
+          toolCalls
+        });
+
+        for (const tc of toolCalls) {
+          if (this._abortController.signal.aborted || runId !== this._activeRunId) {
+            const abortErr = new Error('Request was cancelled.');
+            abortErr.code = 'aborted';
+            throw abortErr;
+          }
+
+          this._events?.emit('chat:stream-status', {
+            id: assistantMsg.id,
+            phase: 'tools',
+            toolName: tc.name
+          });
+
+          const toolResult = await this._toolRegistry.executeTool(tc.name, tc.arguments || {});
+          assistantMsg.meta.toolRuns.push({
+            name: tc.name,
+            ok: Boolean(toolResult?.ok),
+            blockedByTeacherMode: Boolean(toolResult?.blockedByTeacherMode)
+          });
+          this._events?.emit('chat:tool-event', {
+            messageId: assistantMsg.id,
+            toolName: tc.name,
+            result: toolResult
+          });
+
+          turnMessages.push({
+            role: 'tool',
+            toolCallId: tc.id,
+            name: tc.name,
+            content: JSON.stringify(toolResult)
+          });
+        }
+
+        if (assistantMsg.content && !assistantMsg.content.endsWith('\n')) {
+          assistantMsg.content += '\n\n';
+          if (stream) {
+            this._events?.emit('chat:stream-delta', {
+              id: assistantMsg.id,
+              delta: '\n\n',
+              content: assistantMsg.content
+            });
+          }
+        }
       }
 
-      if (!stream && result?.content) {
+      if (!stream && result?.content && !assistantMsg.content) {
         timings.firstByteAt = nowMs();
         timings.firstTextAt = timings.firstByteAt;
         assistantMsg.content = result.content;
+      } else if (!stream && result?.content && assistantMsg.meta.toolRuns.length > 0 && !assistantMsg.content.endsWith(result.content)) {
+        assistantMsg.content += result.content;
       }
 
       timings.completedAt = nowMs();

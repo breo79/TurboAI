@@ -15,6 +15,28 @@ function stripModelPrefix(name) {
   return String(name || '').replace(/^models\//, '');
 }
 
+function sanitizeGeminiSchema(schema) {
+  if (!schema || typeof schema !== 'object') return schema;
+  if (Array.isArray(schema)) return schema.map(sanitizeGeminiSchema);
+
+  const out = {};
+  for (const [key, val] of Object.entries(schema)) {
+    if (key === 'additionalProperties') continue;
+    if (key === 'properties' && val && typeof val === 'object') {
+      const props = {};
+      for (const [pKey, pVal] of Object.entries(val)) {
+        props[pKey] = sanitizeGeminiSchema(pVal);
+      }
+      out.properties = props;
+    } else if (key === 'items') {
+      out.items = sanitizeGeminiSchema(val);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
 export class GeminiProvider extends AIProvider {
   constructor(options = {}) {
     super(options);
@@ -80,21 +102,72 @@ export class GeminiProvider extends AIProvider {
     messages,
     systemPrompt = '',
     temperature = null,
-    maxTokens = null
+    maxTokens = null,
+    tools = null
   }) {
     const cleanModel = stripModelPrefix(model);
     const contents = [];
 
     for (const msg of messages) {
-      if (!msg || !msg.content) continue;
-      if (msg.role !== 'user' && msg.role !== 'assistant') continue;
-      contents.push({
-        role: msg.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: String(msg.content) }]
-      });
+      if (!msg) continue;
+      if (msg.role === 'tool') {
+        const parsedContent =
+          typeof msg.content === 'string' ? safeJsonParse(msg.content, { result: msg.content }) : msg.content;
+        const responsePart = {
+          functionResponse: {
+            name: msg.name || 'tool',
+            response: parsedContent && typeof parsedContent === 'object' ? parsedContent : { result: parsedContent }
+          }
+        };
+        const prev = contents[contents.length - 1];
+        if (prev && prev.role === 'user' && prev.parts.every((p) => p.functionResponse)) {
+          prev.parts.push(responsePart);
+        } else {
+          contents.push({ role: 'user', parts: [responsePart] });
+        }
+        continue;
+      }
+
+      if (msg.role === 'assistant' && Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
+        const parts = [];
+        if (msg.content) parts.push({ text: String(msg.content) });
+        for (const tc of msg.toolCalls) {
+          const part = {
+            functionCall: {
+              name: tc.name,
+              args: tc.arguments && typeof tc.arguments === 'object' ? tc.arguments : {}
+            }
+          };
+          if (tc.thoughtSignature) {
+            part.thoughtSignature = tc.thoughtSignature;
+          }
+          parts.push(part);
+        }
+        contents.push({ role: 'model', parts });
+        continue;
+      }
+
+      if ((msg.role === 'user' || msg.role === 'assistant') && msg.content) {
+        contents.push({
+          role: msg.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: String(msg.content) }]
+        });
+      }
     }
 
     const body = { contents };
+
+    if (Array.isArray(tools) && tools.length > 0) {
+      body.tools = [
+        {
+          functionDeclarations: tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            parameters: sanitizeGeminiSchema(t.parameters || { type: 'object', properties: {} })
+          }))
+        }
+      ];
+    }
 
     if (systemPrompt && systemPrompt.trim()) {
       body.systemInstruction = {
@@ -176,10 +249,21 @@ export class GeminiProvider extends AIProvider {
 
     let hasThinking = false;
     const visibleParts = [];
+    const toolCalls = [];
     for (const part of parts) {
       if (!part) continue;
       if (part.thought) {
         hasThinking = true;
+      } else if (part.functionCall && part.functionCall.name) {
+        toolCalls.push({
+          id: `gemini_call_${toolCalls.length}`,
+          name: part.functionCall.name,
+          arguments:
+            part.functionCall.args && typeof part.functionCall.args === 'object'
+              ? part.functionCall.args
+              : {},
+          ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {})
+        });
       } else if (typeof part.text === 'string') {
         visibleParts.push(part.text);
       }
@@ -187,7 +271,8 @@ export class GeminiProvider extends AIProvider {
 
     return {
       textDelta: visibleParts.join(''),
-      thinking: hasThinking && visibleParts.length === 0,
+      toolCalls: toolCalls.length > 0 ? toolCalls : null,
+      thinking: hasThinking && visibleParts.length === 0 && toolCalls.length === 0,
       finishReason: candidate?.finishReason || null,
       usage: parsed.usageMetadata || null,
       model: parsed.modelVersion || null,
@@ -214,7 +299,22 @@ export class GeminiProvider extends AIProvider {
       .map((part) => part.text)
       .join('\n');
 
-    if (!content.trim()) {
+    const toolCalls = [];
+    for (const part of parts) {
+      if (part?.functionCall?.name) {
+        toolCalls.push({
+          id: `gemini_call_${toolCalls.length}`,
+          name: part.functionCall.name,
+          arguments:
+            part.functionCall.args && typeof part.functionCall.args === 'object'
+              ? part.functionCall.args
+              : {},
+          ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {})
+        });
+      }
+    }
+
+    if (!content.trim() && toolCalls.length === 0) {
       throw new ProviderError('Gemini returned an empty response.', {
         providerId: this.id,
         code: 'empty_response',
@@ -226,7 +326,8 @@ export class GeminiProvider extends AIProvider {
       content,
       finishReason: candidate?.finishReason || 'STOP',
       usage: data?.usageMetadata || null,
-      model: data?.modelVersion || stripModelPrefix(requestedModel)
+      model: data?.modelVersion || stripModelPrefix(requestedModel),
+      toolCalls
     };
   }
 

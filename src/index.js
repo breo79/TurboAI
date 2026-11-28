@@ -4,6 +4,9 @@ import { SettingsManager } from './core/settings.js';
 import { StorageService } from './core/storage.js';
 import { MCPManager } from './features/mcp.js';
 import { ProjectInspector } from './features/project.js';
+import { ScratchKnowledge } from './features/scratch-knowledge.js';
+import { WorkspaceToolRegistry } from './features/tools.js';
+import { WorkspaceController } from './features/workspace.js';
 import { GeminiProvider } from './providers/gemini.js';
 import { OpenAIProvider } from './providers/openai.js';
 import { OpenRouterProvider } from './providers/openrouter.js';
@@ -36,13 +39,31 @@ const projectInspector = new ProjectInspector({
   getVm: () => Scratch.vm || null
 });
 
+const scratchKnowledge = new ScratchKnowledge({
+  getBlockly: () => globalThis.ScratchBlocks || Scratch.gui?.getBlockly?.() || null,
+  getVm: () => Scratch.vm || null
+});
+
+const workspaceController = new WorkspaceController({
+  knowledge: scratchKnowledge,
+  settings,
+  getVm: () => Scratch.vm || null
+});
+
+const toolRegistry = new WorkspaceToolRegistry({
+  knowledge: scratchKnowledge,
+  workspace: workspaceController,
+  settings
+});
+
 const mcpManager = new MCPManager({ events, settings });
 
 const assistant = new AssistantEngine({
   settings,
   providers,
   events,
-  projectInspector
+  projectInspector,
+  toolRegistry
 });
 
 const ui = new TurboAIInterface({
@@ -173,6 +194,9 @@ if (typeof __TURBOAI_DEV__ !== 'undefined' && __TURBOAI_DEV__) {
     settings,
     providers,
     projectInspector,
+    scratchKnowledge,
+    workspaceController,
+    toolRegistry,
     mcpManager,
     assistant,
     ui,

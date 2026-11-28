@@ -27,6 +27,9 @@ TurboAI/
 │   │   └── interface.js       # Shadow DOM host & floating drawer shell
 │   └── features/
 │       ├── project.js         # Read-only Scratch VM inspector & mutation safety guard
+│       ├── scratch-knowledge.js # Scratch 3.0 programming knowledge & runtime block discovery
+│       ├── workspace.js       # Blockly + VM workspace inspection, creation, editing & deletion
+│       ├── tools.js           # Validated AI workspace tool registry
 │       └── mcp.js             # Future MCP integration scaffold
 ├── build/                     # Generated standalone bundles
 ├── tools/
@@ -75,6 +78,7 @@ Models are discovered dynamically from each provider's live catalog (no hardcode
 
 - **Live Streaming**: OpenAI, OpenRouter, and Google Gemini responses stream incrementally via Server-Sent Events (SSE) with coalesced Markdown updates and `AbortController` cancellation (**Stop** preserves already received text).
 - **TurboWarp Dark Theme & Movable Window**: The Shadow DOM drawer matches TurboWarp's dark theme, can be dragged by its header bar, resized from its edges/bottom corners, stays clamped within the viewport, and persists its last size/position.
+- **Scratch Workspace Interaction**: TurboAI can inspect existing scripts, discover registered Scratch/TurboWarp block schemas, and create, edit, connect, and delete blocks via validated workspace tools (`ScratchBlocks` + VM fallback). **Teacher Mode** strictly blocks all workspace mutations at both the tool registry and mutation layer.
 
 ## Future Architecture
 

@@ -146,6 +146,85 @@ export async function consumeSSEStream(response, { onEvent, onFirstByte, signal 
 }
 
 /**
+ * Shared OpenAI-compatible message/tool serialization & tool-call parsing helpers
+ * used by OpenAI and OpenRouter without duplicating logic.
+ */
+export function formatOpenAICompatibleMessages(messages = [], systemPrompt = '', systemRole = 'system') {
+  const formatted = [];
+  if (systemPrompt && systemPrompt.trim()) {
+    formatted.push({
+      role: systemRole,
+      content: systemPrompt.trim()
+    });
+  }
+
+  for (const msg of messages) {
+    if (!msg) continue;
+    if (msg.role === 'tool') {
+      formatted.push({
+        role: 'tool',
+        tool_call_id: msg.toolCallId || msg.id || '',
+        content: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? {})
+      });
+      continue;
+    }
+
+    if (msg.role === 'assistant' && Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
+      formatted.push({
+        role: 'assistant',
+        content: msg.content ? String(msg.content) : null,
+        tool_calls: msg.toolCalls.map((tc) => ({
+          id: tc.id,
+          type: 'function',
+          function: {
+            name: tc.name,
+            arguments: typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {})
+          }
+        }))
+      });
+      continue;
+    }
+
+    if ((msg.role === 'user' || msg.role === 'assistant') && msg.content) {
+      formatted.push({
+        role: msg.role,
+        content: String(msg.content)
+      });
+    }
+  }
+
+  return formatted;
+}
+
+export function extractOpenAIStreamToolDeltas(deltaToolCalls) {
+  if (!Array.isArray(deltaToolCalls) || deltaToolCalls.length === 0) return null;
+  return deltaToolCalls.map((tc, idx) => ({
+    index: Number.isInteger(tc?.index) ? tc.index : idx,
+    id: tc?.id || null,
+    name: tc?.function?.name || '',
+    argumentsDelta: typeof tc?.function?.arguments === 'string' ? tc.function.arguments : ''
+  }));
+}
+
+export function normalizeOpenAIToolCalls(rawToolCalls) {
+  if (!Array.isArray(rawToolCalls) || rawToolCalls.length === 0) return [];
+  return rawToolCalls.map((tc, idx) => {
+    const rawArgs = tc?.function?.arguments;
+    const parsedArgs =
+      typeof rawArgs === 'string'
+        ? safeJsonParse(rawArgs, {})
+        : rawArgs && typeof rawArgs === 'object'
+          ? rawArgs
+          : {};
+    return {
+      id: tc?.id || `call_${idx}`,
+      name: tc?.function?.name || '',
+      arguments: parsedArgs || {}
+    };
+  });
+}
+
+/**
  * Base interface for AI providers.
  */
 export class AIProvider {
@@ -299,6 +378,7 @@ export class AIProvider {
     temperature = null,
     maxTokens = null,
     modelInfo = null,
+    tools = null,
     signal
   }) {
     this._validateChatInputs(apiKey, model);
@@ -310,7 +390,8 @@ export class AIProvider {
       systemPrompt,
       temperature,
       maxTokens,
-      modelInfo
+      modelInfo,
+      tools: Array.isArray(tools) && tools.length > 0 ? tools : null
     });
 
     const data = await this._requestJson(request.url, {
@@ -334,6 +415,7 @@ export class AIProvider {
     temperature = null,
     maxTokens = null,
     modelInfo = null,
+    tools = null,
     signal,
     onNetworkStart,
     onFirstByte,
@@ -356,7 +438,8 @@ export class AIProvider {
       systemPrompt,
       temperature,
       maxTokens,
-      modelInfo
+      modelInfo,
+      tools: Array.isArray(tools) && tools.length > 0 ? tools : null
     });
 
     onNetworkStart?.();
@@ -416,6 +499,8 @@ export class AIProvider {
     let finishReason = 'stop';
     let usage = null;
     const streamState = {};
+    const toolCallMap = new Map();
+    const directToolCalls = [];
 
     try {
       await consumeSSEStream(response, {
@@ -436,6 +521,26 @@ export class AIProvider {
           if (parsed.textDelta) {
             accumulated += parsed.textDelta;
             onDelta?.(parsed.textDelta, accumulated);
+          }
+
+          if (Array.isArray(parsed.toolCallDeltas)) {
+            for (const delta of parsed.toolCallDeltas) {
+              const key = delta.index ?? 0;
+              let entry = toolCallMap.get(key);
+              if (!entry) {
+                entry = { id: delta.id || `call_${key}`, name: '', argumentsRaw: '' };
+                toolCallMap.set(key, entry);
+              }
+              if (delta.id) entry.id = delta.id;
+              if (delta.name) entry.name += delta.name;
+              if (delta.argumentsDelta) entry.argumentsRaw += delta.argumentsDelta;
+            }
+          }
+
+          if (Array.isArray(parsed.toolCalls)) {
+            for (const tc of parsed.toolCalls) {
+              directToolCalls.push(tc);
+            }
           }
 
           if (parsed.done) {
@@ -471,7 +576,18 @@ export class AIProvider {
       });
     }
 
-    if (!accumulated.trim()) {
+    const toolCalls =
+      directToolCalls.length > 0
+        ? directToolCalls
+        : [...toolCallMap.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([, entry]) => ({
+              id: entry.id,
+              name: entry.name,
+              arguments: entry.argumentsRaw ? safeJsonParse(entry.argumentsRaw, {}) || {} : {}
+            }));
+
+    if (!accumulated.trim() && toolCalls.length === 0) {
       throw new ProviderError(`${this.name} returned an empty response.`, {
         providerId: this.id,
         code: 'empty_response'
@@ -482,7 +598,8 @@ export class AIProvider {
       content: accumulated,
       finishReason,
       usage,
-      model: resolvedModel
+      model: resolvedModel,
+      toolCalls
     };
   }
 }
