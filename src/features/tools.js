@@ -1,8 +1,19 @@
+import { ScriptPlanner } from './script-planner.js';
+import { ScriptRepairer } from './script-repair.js';
+import { ScriptVerifier } from './script-verifier.js';
+
 /**
- * Structured internal AI tool interface for Scratch workspace inspection and
- * validated block manipulation. Prevents arbitrary JS execution and enforces
+ * Structured internal AI tool interface for Scratch workspace inspection,
+ * dependency-aware script planning, structural verification, controlled repair,
+ * and validated block manipulation. Prevents arbitrary JS execution and enforces
  * Teacher Mode read-only rules at both tool discovery and tool execution time.
  */
+
+const BLOCK_SPEC_SCHEMA = {
+  type: 'object',
+  description:
+    'A Scratch block node. Use "inputs" for literal values/reporters/booleans and "statements" for C-block stacks (e.g., {"SUBSTACK": [...]}).'
+};
 
 const TOOL_DEFINITIONS = [
   {
@@ -75,10 +86,79 @@ const TOOL_DEFINITIONS = [
     }
   },
   {
+    name: 'build_script',
+    mutating: true,
+    description:
+      'Recommended for multi-block or nested scripts: builds a complete script from a declarative plan tree (with "statements" like SUBSTACK/SUBSTACK2 and nested boolean/reporter "inputs"), executes dependency-ordered creation, verifies against the live workspace, and attempts safe repair if needed.',
+    parameters: {
+      type: 'object',
+      properties: {
+        script: {
+          type: 'array',
+          description:
+            'Ordered stack of top-to-bottom blocks. Each item: { opcode, fields?, inputs?: { literalOrReporterBlock }, statements?: { SUBSTACK: [...], SUBSTACK2?: [...] } }.',
+          items: BLOCK_SPEC_SCHEMA
+        },
+        targetName: { type: 'string', description: 'Optional sprite or Stage name.' },
+        x: { type: 'number', description: 'Optional X coordinate for the root block.' },
+        y: { type: 'number', description: 'Optional Y coordinate for the root block.' },
+        autoRepair: {
+          type: 'boolean',
+          description: 'Whether to run controlled repair automatically if post-build verification finds a mismatch (default true).'
+        }
+      },
+      required: ['script']
+    }
+  },
+  {
+    name: 'verify_script',
+    mutating: false,
+    description:
+      'Read-only structural verification: inspects the live workspace and checks whether an actual script starting at rootBlockId matches a declarative plan (parent/slot ownership, SUBSTACK vs next, fields, inputs, detached/extra blocks).',
+    parameters: {
+      type: 'object',
+      properties: {
+        script: {
+          type: 'array',
+          description: 'Expected script structure to verify against the live workspace.',
+          items: BLOCK_SPEC_SCHEMA
+        },
+        rootBlockId: {
+          type: 'string',
+          description: 'Actual root block ID in the workspace to verify against.'
+        },
+        targetName: { type: 'string', description: 'Optional sprite or Stage name.' }
+      },
+      required: ['script', 'rootBlockId']
+    }
+  },
+  {
+    name: 'repair_script',
+    mutating: true,
+    description:
+      'Controlled surgical repair: inspects an existing workspace script against an expected plan, moves misplaced/detached existing blocks into their intended slots without duplicating them, preserves unrelated scripts, and re-verifies.',
+    parameters: {
+      type: 'object',
+      properties: {
+        script: {
+          type: 'array',
+          description: 'Expected script structure to repair toward.',
+          items: BLOCK_SPEC_SCHEMA
+        },
+        rootBlockId: {
+          type: 'string',
+          description: 'Existing root block ID of the script to repair.'
+        },
+        targetName: { type: 'string', description: 'Optional sprite or Stage name.' }
+      },
+      required: ['script', 'rootBlockId']
+    }
+  },
+  {
     name: 'create_block',
     mutating: true,
     description:
-      'Create a Scratch block with validated opcode, optional fields/literal inputs, and optional connection to an existing parentBlockId.',
+      'Create a single Scratch block with validated opcode, optional fields/literal shadow inputs, and optional connection to parentBlockId. Always specify connectionType="statement" + inputName="SUBSTACK" when placing inside a C-block!',
     parameters: {
       type: 'object',
       properties: {
@@ -89,7 +169,7 @@ const TOOL_DEFINITIONS = [
         },
         inputs: {
           type: 'object',
-          description: 'Optional map of literal value inputName -> number/string (e.g., {"DEGREES": 45}).'
+          description: 'Optional map of literal shadow inputName -> number/string (e.g., {"DEGREES": 45}). Do not pass SUBSTACK or CONDITION here.'
         },
         parentBlockId: {
           type: 'string',
@@ -98,7 +178,8 @@ const TOOL_DEFINITIONS = [
         connectionType: {
           type: 'string',
           enum: ['next', 'statement', 'value', 'boolean'],
-          description: 'How to connect to parentBlockId (default "next"). Use "statement" for C-block SUBSTACK.'
+          description:
+            'How to connect to parentBlockId. Use "next" to attach below, "statement" for C-block SUBSTACK/SUBSTACK2, "boolean" for CONDITION, "value" for reporter inputs.'
         },
         inputName: {
           type: 'string',
@@ -147,7 +228,7 @@ const TOOL_DEFINITIONS = [
     name: 'connect_blocks',
     mutating: true,
     description:
-      'Connect an existing childBlockId to parentBlockId as a next stack block, statement body (SUBSTACK), or value/boolean input.',
+      'Connect an existing childBlockId to parentBlockId as a next stack block, statement body (SUBSTACK/SUBSTACK2), or value/boolean input, with slot verification.',
     parameters: {
       type: 'object',
       properties: {
@@ -158,6 +239,10 @@ const TOOL_DEFINITIONS = [
           enum: ['next', 'statement', 'value', 'boolean']
         },
         inputName: { type: 'string' },
+        healOldStack: {
+          type: 'boolean',
+          description: 'If true, detach only childBlockId from its previous stack and heal blocks below it.'
+        },
         targetName: { type: 'string' }
       },
       required: ['parentBlockId', 'childBlockId', 'connectionType']
@@ -181,10 +266,21 @@ const TOOL_DEFINITIONS = [
 ];
 
 export class WorkspaceToolRegistry {
-  constructor({ knowledge, workspace, settings = null } = {}) {
+  constructor({ knowledge, workspace, settings = null, verifier = null, repairer = null, planner = null } = {}) {
     this._knowledge = knowledge;
     this._workspace = workspace;
     this._settings = settings;
+    this._verifier = verifier || new ScriptVerifier({ knowledge, workspace });
+    this._repairer = repairer || new ScriptRepairer({ knowledge, workspace, verifier: this._verifier, settings });
+    this._planner =
+      planner ||
+      new ScriptPlanner({
+        knowledge,
+        workspace,
+        verifier: this._verifier,
+        repairer: this._repairer,
+        settings
+      });
     this._defsByName = new Map(TOOL_DEFINITIONS.map((t) => [t.name, t]));
   }
 
@@ -207,6 +303,7 @@ export class WorkspaceToolRegistry {
       return {
         ok: false,
         blockedByTeacherMode: true,
+        status: 'blocked_by_teacher_mode',
         error: `Tool "${name}" is blocked because Teacher Mode is enabled (strictly read-only).`
       };
     }
@@ -242,6 +339,23 @@ export class WorkspaceToolRegistry {
           return await this._workspace.inspectScript(args);
         case 'inspect_block':
           return await this._workspace.inspectBlock(args);
+        case 'build_script':
+          return await this._planner.executePlan(args, {
+            autoRepair: args.autoRepair !== false,
+            targetName: args.targetName || ''
+          });
+        case 'verify_script':
+          return await this._verifier.verifyScript({
+            plan: args,
+            rootBlockId: args.rootBlockId,
+            targetName: args.targetName || ''
+          });
+        case 'repair_script':
+          return await this._repairer.repairScript({
+            plan: args,
+            rootBlockId: args.rootBlockId,
+            targetName: args.targetName || ''
+          });
         case 'create_block':
           return await this._workspace.createBlock(args);
         case 'set_block_field':

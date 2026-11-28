@@ -26,7 +26,7 @@ function getShadowPrimaryField(shadowBlock) {
   return null;
 }
 
-function summarizeBlockNode(node, indent = 0) {
+export function formatBlockTreeSummary(node, indent = 0) {
   if (!node) return [];
   const pad = '  '.repeat(indent);
   const lines = [];
@@ -39,12 +39,14 @@ function summarizeBlockNode(node, indent = 0) {
         const vals = Object.values(inp.block.fields);
         inputParts.push(`${inpName}=${vals.join(',')}`);
       } else {
-        const nested = summarizeBlockNode(inp.block, 0)[0] || inp.block.opcode;
+        const nested = formatBlockTreeSummary(inp.block, 0)[0] || inp.block.opcode;
         inputParts.push(`${inpName}=(${nested.trim()})`);
       }
     } else if (inp.shadow?.fields) {
       const vals = Object.values(inp.shadow.fields);
       inputParts.push(`${inpName}=${vals.join(',')}`);
+    } else if (inp.type === 'boolean') {
+      inputParts.push(`${inpName}=(empty)`);
     }
   }
 
@@ -53,14 +55,17 @@ function summarizeBlockNode(node, indent = 0) {
   lines.push(`${pad}${node.opcode}${metaParts.length ? ` (${metaParts.join(', ')})` : ''}`);
 
   for (const [inpName, inp] of Object.entries(node.inputs || {})) {
-    if (inp.type === 'statement' && inp.block) {
-      lines.push(`${pad}  [${inpName}]`);
-      lines.push(...summarizeBlockNode(inp.block, indent + 2));
+    if (inp.type !== 'statement') continue;
+    if (inp.block) {
+      lines.push(`${pad}  [${inpName}]:`);
+      lines.push(...formatBlockTreeSummary(inp.block, indent + 2));
+    } else {
+      lines.push(`${pad}  [${inpName}]: (empty)`);
     }
   }
 
   if (node.next) {
-    lines.push(...summarizeBlockNode(node.next, indent));
+    lines.push(...formatBlockTreeSummary(node.next, indent));
   }
   return lines;
 }
@@ -338,7 +343,8 @@ export class WorkspaceController {
           x: tree.x,
           y: tree.y,
           blockCount: this._countTreeBlocks(tree),
-          summary: summarizeBlockNode(tree).join('\n')
+          summary: formatBlockTreeSummary(tree).join('\n'),
+          tree
         });
       }
     } else {
@@ -357,7 +363,8 @@ export class WorkspaceController {
           x: tree.x,
           y: tree.y,
           blockCount: this._countTreeBlocks(tree),
-          summary: summarizeBlockNode(tree).join('\n')
+          summary: formatBlockTreeSummary(tree).join('\n'),
+          tree
         });
       }
     }
@@ -370,7 +377,107 @@ export class WorkspaceController {
       targets,
       scriptCount: scripts.length,
       blockCount: nonShadowCount,
-      scripts
+      scripts: scripts.map(({ tree: _tree, ...rest }) => rest)
+    };
+  }
+
+  async getWorkspaceSnapshot({ targetName = '' } = {}) {
+    const backend = await this._resolveBackend(targetName);
+    if (backend.mode === 'none') {
+      return { ok: false, error: backend.error };
+    }
+
+    const originals = backend.vm
+      ? backend.vm.runtime.targets.filter((t) => t && t.isOriginal !== false)
+      : [];
+
+    const targets = originals.map((t) => ({
+      name: getTargetName(t),
+      isStage: Boolean(t.isStage),
+      isActive: t === backend.vm.editingTarget,
+      blockCount: Object.keys(t.blocks?._blocks || {}).length
+    }));
+
+    const scripts = [];
+    const serializedAll = {};
+
+    if (backend.mode === 'blockly') {
+      const topBlocks = backend.workspace.getTopBlocks?.(true) || [];
+      for (const top of topBlocks) {
+        if (top.isShadow?.()) continue;
+        const tree = this._serializeBlocklyBlock(top);
+        if (!tree) continue;
+        scripts.push({
+          rootBlockId: tree.id,
+          opcode: tree.opcode,
+          x: tree.x,
+          y: tree.y,
+          blockCount: this._countTreeBlocks(tree),
+          summary: formatBlockTreeSummary(tree).join('\n'),
+          tree
+        });
+      }
+      const allBlocks = backend.workspace.getAllBlocks?.(false) || [];
+      for (const b of allBlocks) {
+        if (!b || b.isShadow?.()) continue;
+        serializedAll[b.id] = this._serializeBlocklyBlock(b);
+      }
+    } else {
+      const blocksMap = backend.target.blocks._blocks || {};
+      const topIds = Array.isArray(backend.target.blocks._scripts)
+        ? backend.target.blocks._scripts
+        : Object.keys(blocksMap).filter((id) => blocksMap[id]?.topLevel && !blocksMap[id]?.shadow);
+
+      for (const rootId of topIds) {
+        const tree = this._serializeVmBlock(blocksMap, rootId);
+        if (!tree || tree.shadow) continue;
+        scripts.push({
+          rootBlockId: tree.id,
+          opcode: tree.opcode,
+          x: tree.x,
+          y: tree.y,
+          blockCount: this._countTreeBlocks(tree),
+          summary: formatBlockTreeSummary(tree).join('\n'),
+          tree
+        });
+      }
+      for (const [id, b] of Object.entries(blocksMap)) {
+        if (!b || b.shadow) continue;
+        serializedAll[id] = this._serializeVmBlock(blocksMap, id);
+      }
+    }
+
+    const blocksById = {};
+    for (const [id, node] of Object.entries(serializedAll)) {
+      if (!node) continue;
+      let parentSlot = 'root';
+      if (node.parentId) {
+        const parentNode = serializedAll[node.parentId];
+        if (parentNode?.nextId === id) {
+          parentSlot = 'next';
+        } else if (parentNode?.inputs) {
+          const entry = Object.entries(parentNode.inputs).find(([, inp]) => inp?.blockId === id);
+          parentSlot = entry ? entry[0] : 'unknown';
+        } else {
+          parentSlot = 'unknown';
+        }
+      }
+      blocksById[id] = {
+        ...node,
+        parentSlot
+      };
+    }
+
+    return {
+      ok: true,
+      backend: backend.mode,
+      target: backend.target ? getTargetName(backend.target) : 'Active Workspace',
+      activeTarget: backend.vm?.editingTarget ? getTargetName(backend.vm.editingTarget) : null,
+      targets,
+      scriptCount: scripts.length,
+      blockCount: Object.keys(blocksById).length,
+      scripts,
+      blocksById
     };
   }
 
@@ -410,7 +517,7 @@ export class WorkspaceController {
       backend: res.backend,
       rootBlockId,
       blockCount: this._countTreeBlocks(res.block),
-      summary: summarizeBlockNode(res.block).join('\n'),
+      summary: formatBlockTreeSummary(res.block).join('\n'),
       tree: res.block
     };
   }
@@ -444,8 +551,84 @@ export class WorkspaceController {
     return { x, y: maxY };
   }
 
+  _resolveConnectionIntent(parentDef, connectionType = '', inputName = '') {
+    const rawType = typeof connectionType === 'string' ? connectionType.trim() : '';
+    const rawInput = typeof inputName === 'string' ? inputName.trim() : '';
+
+    if (!rawType) {
+      if (rawInput) {
+        const inpDef = parentDef.inputs.find((i) => i.name === rawInput);
+        if (!inpDef) {
+          return {
+            error: `Block "${parentDef.opcode}" has no input named "${rawInput}".`
+          };
+        }
+        return { resolvedType: inpDef.type, resolvedInputName: rawInput, error: null };
+      }
+      return { resolvedType: 'next', resolvedInputName: '', error: null };
+    }
+
+    if (rawType === 'next') {
+      if (rawInput) {
+        const inpDef = parentDef.inputs.find((i) => i.name === rawInput);
+        const hint = inpDef
+          ? ` Use connectionType: "${inpDef.type}" to attach into "${rawInput}".`
+          : '';
+        return {
+          error: `Conflicting connection parameters: cannot specify inputName "${rawInput}" with connectionType "next".${hint}`
+        };
+      }
+      return { resolvedType: 'next', resolvedInputName: '', error: null };
+    }
+
+    if (rawType === 'statement') {
+      const statementInputs = parentDef.inputs.filter((i) => i.type === 'statement');
+      if (statementInputs.length === 0) {
+        return { error: `Block "${parentDef.opcode}" has no statement inputs.` };
+      }
+      if (!rawInput) {
+        if (statementInputs.length > 1) {
+          return {
+            error: `Block "${parentDef.opcode}" has multiple statement inputs (${statementInputs.map((i) => i.name).join(', ')}); specify inputName explicitly.`
+          };
+        }
+        return { resolvedType: 'statement', resolvedInputName: statementInputs[0].name, error: null };
+      }
+      const inpDef = parentDef.inputs.find((i) => i.name === rawInput);
+      if (!inpDef || inpDef.type !== 'statement') {
+        return { error: `Block "${parentDef.opcode}" has no statement input named "${rawInput}".` };
+      }
+      return { resolvedType: 'statement', resolvedInputName: rawInput, error: null };
+    }
+
+    if (rawType === 'value' || rawType === 'boolean') {
+      if (!rawInput) {
+        return { error: 'inputName is required when connecting to a value or boolean input.' };
+      }
+      const inpDef = parentDef.inputs.find((i) => i.name === rawInput);
+      if (!inpDef || inpDef.type === 'statement') {
+        return { error: `Block "${parentDef.opcode}" has no value/boolean input named "${rawInput}".` };
+      }
+      if (rawType === 'boolean' && inpDef.type !== 'boolean') {
+        return {
+          error: `Input "${rawInput}" on "${parentDef.opcode}" is type "${inpDef.type}", not "boolean".`
+        };
+      }
+      return { resolvedType: inpDef.type, resolvedInputName: rawInput, error: null };
+    }
+
+    return {
+      error: `Unsupported connectionType "${rawType}". Expected "next", "statement", "value", or "boolean".`
+    };
+  }
+
   _validateConnection(parentDef, childDef, connectionType, inputName) {
-    if (connectionType === 'next') {
+    const intent = this._resolveConnectionIntent(parentDef, connectionType, inputName);
+    if (intent.error) return intent.error;
+
+    const { resolvedType, resolvedInputName } = intent;
+
+    if (resolvedType === 'next') {
       if (!parentDef.hasNext) {
         return `Block "${parentDef.opcode}" has no next connection (hat/cap/forever blocks cannot have blocks attached below them).`;
       }
@@ -455,39 +638,25 @@ export class WorkspaceController {
       return null;
     }
 
-    if (connectionType === 'statement') {
-      const targetInput =
-        inputName ||
-        parentDef.inputs.find((i) => i.type === 'statement')?.name ||
-        'SUBSTACK';
-      const inpDef = parentDef.inputs.find((i) => i.name === targetInput);
-      if (!inpDef || inpDef.type !== 'statement') {
-        return `Block "${parentDef.opcode}" has no statement input named "${targetInput}".`;
-      }
+    if (resolvedType === 'statement') {
       if (!childDef.hasPrevious) {
-        return `Block "${childDef.opcode}" has no previous connection and cannot be placed inside statement input "${targetInput}".`;
+        return `Block "${childDef.opcode}" has no previous connection and cannot be placed inside statement input "${resolvedInputName}".`;
       }
       return null;
     }
 
-    if (connectionType === 'value' || connectionType === 'boolean') {
-      if (!inputName) {
-        return 'inputName is required when connecting to a value or boolean input.';
-      }
-      const inpDef = parentDef.inputs.find((i) => i.name === inputName);
-      if (!inpDef || inpDef.type === 'statement') {
-        return `Block "${parentDef.opcode}" has no value/boolean input named "${inputName}".`;
-      }
+    if (resolvedType === 'value' || resolvedType === 'boolean') {
+      const inpDef = parentDef.inputs.find((i) => i.name === resolvedInputName);
       if (!childDef.hasOutput) {
-        return `Block "${childDef.opcode}" has no output connection and cannot fit inside input "${inputName}".`;
+        return `Block "${childDef.opcode}" has no output connection and cannot fit inside input "${resolvedInputName}".`;
       }
-      if (inpDef.type === 'boolean' && childDef.outputType !== 'Boolean') {
-        return `Input "${inputName}" expects a Boolean block, but "${childDef.opcode}" outputs "${childDef.outputType || 'Value'}".`;
+      if (inpDef?.type === 'boolean' && childDef.outputType !== 'Boolean') {
+        return `Input "${resolvedInputName}" expects a Boolean block, but "${childDef.opcode}" outputs "${childDef.outputType || 'Value'}".`;
       }
       return null;
     }
 
-    return `Unsupported connectionType "${connectionType}". Expected "next", "statement", "value", or "boolean".`;
+    return `Unsupported connectionType "${resolvedType}".`;
   }
 
   _attachBlocklyShadowsAndValues(backend, block, def, inputValues = {}) {
@@ -549,7 +718,7 @@ export class WorkspaceController {
     x,
     y,
     parentBlockId = null,
-    connectionType = 'next',
+    connectionType = '',
     inputName = '',
     targetName = ''
   } = {}) {
@@ -569,15 +738,66 @@ export class WorkspaceController {
         return { ok: false, error: `Block "${opcode}" has no field named "${fName}".` };
       }
     }
-    for (const iName of Object.keys(inputs || {})) {
-      if (!def.inputs.some((i) => i.name === iName)) {
+    for (const [iName, iVal] of Object.entries(inputs || {})) {
+      const inpDef = def.inputs.find((i) => i.name === iName);
+      if (!inpDef) {
         return { ok: false, error: `Block "${opcode}" has no input named "${iName}".` };
+      }
+      if (inpDef.type === 'statement') {
+        return {
+          ok: false,
+          error: `Input "${iName}" on "${opcode}" is a statement input, not a literal value. Create child blocks with parentBlockId, connectionType: "statement", and inputName: "${iName}" (or use build_script).`
+        };
+      }
+      if (inpDef.type === 'boolean') {
+        return {
+          ok: false,
+          error: `Input "${iName}" on "${opcode}" is a boolean input and requires a connected Boolean block, not a literal value.`
+        };
+      }
+      if (!inpDef.shadow) {
+        return { ok: false, error: `Input "${iName}" on "${opcode}" does not have a literal shadow field.` };
+      }
+      if (iVal !== null && typeof iVal === 'object') {
+        return {
+          ok: false,
+          error: `Input "${iName}" in create_block expects a literal value; create reporter blocks separately and connect them via connect_blocks or build_script.`
+        };
       }
     }
 
     const backend = await this._resolveBackend(targetName);
     if (backend.mode === 'none') {
       return { ok: false, error: backend.error };
+    }
+
+    // Validate intended parent connection BEFORE creating an orphan block
+    let resolvedConnectionType = connectionType;
+    let resolvedInputName = inputName;
+    if (parentBlockId) {
+      const parentCheck = await this.inspectBlock({ blockId: parentBlockId, targetName });
+      if (!parentCheck.ok) {
+        return { ok: false, error: `Parent block "${parentBlockId}" not found.` };
+      }
+      const parentDef = this._knowledge.discoverBlock(parentCheck.block.opcode);
+      if (!parentDef) {
+        return { ok: false, error: `Cannot validate unknown parent opcode "${parentCheck.block.opcode}".` };
+      }
+      const intent = this._resolveConnectionIntent(parentDef, connectionType, inputName);
+      if (intent.error) {
+        return { ok: false, error: intent.error };
+      }
+      const reason = this._validateConnection(
+        parentDef,
+        def,
+        intent.resolvedType,
+        intent.resolvedInputName
+      );
+      if (reason) {
+        return { ok: false, error: reason };
+      }
+      resolvedConnectionType = intent.resolvedType;
+      resolvedInputName = intent.resolvedInputName;
     }
 
     const pos =
@@ -653,8 +873,8 @@ export class WorkspaceController {
       const connRes = await this.connectBlocks({
         parentBlockId,
         childBlockId: createdId,
-        connectionType,
-        inputName,
+        connectionType: resolvedConnectionType,
+        inputName: resolvedInputName,
         targetName
       });
       if (!connRes.ok) {
@@ -847,11 +1067,63 @@ export class WorkspaceController {
     };
   }
 
+  _findVmParentInput(blocksMap, parentId, childId) {
+    if (!parentId || !blocksMap[parentId]) return undefined;
+    for (const [k, v] of Object.entries(blocksMap[parentId].inputs || {})) {
+      if (v?.block === childId) return k;
+    }
+    return undefined;
+  }
+
+  _vmDetachBlock(blocksMap, blocksApi, blockId, healStack = false, detachedCoord = { x: 60, y: 60 }) {
+    const block = blocksMap[blockId];
+    if (!block) return;
+
+    const oldParent = block.parent || undefined;
+    const oldInput = this._findVmParentInput(blocksMap, oldParent, blockId);
+    const nextId = block.next || null;
+
+    if (oldParent) {
+      blocksApi.moveBlock({
+        id: blockId,
+        oldParent,
+        oldInput,
+        newCoordinate: detachedCoord
+      });
+    }
+
+    if (healStack && nextId && blocksMap[nextId]) {
+      blocksApi.moveBlock({
+        id: nextId,
+        oldParent: blockId,
+        newCoordinate: detachedCoord
+      });
+      block.next = null;
+
+      if (oldParent && blocksMap[oldParent]) {
+        blocksApi.moveBlock({
+          id: nextId,
+          newParent: oldParent,
+          newInput: oldInput
+        });
+        if (blocksMap[nextId]) blocksMap[nextId].topLevel = false;
+      } else if (blocksMap[nextId]) {
+        blocksMap[nextId].topLevel = true;
+      }
+    }
+
+    if (blocksMap[blockId]) {
+      blocksMap[blockId].parent = null;
+      blocksMap[blockId].topLevel = true;
+    }
+  }
+
   async connectBlocks({
     parentBlockId,
     childBlockId,
-    connectionType = 'next',
+    connectionType = '',
     inputName = '',
+    healOldStack = false,
     targetName = ''
   } = {}) {
     const guard = this._assertCanMutate('connect blocks');
@@ -867,39 +1139,65 @@ export class WorkspaceController {
     const backend = await this._resolveBackend(targetName);
     if (backend.mode === 'none') return { ok: false, error: backend.error };
 
+    let resolvedType = '';
+    let resolvedInputName = '';
+
     if (backend.mode === 'blockly') {
       const parent = backend.workspace.getBlockById?.(parentBlockId);
       const child = backend.workspace.getBlockById?.(childBlockId);
       if (!parent) return { ok: false, error: `Parent block "${parentBlockId}" not found.` };
       if (!child) return { ok: false, error: `Child block "${childBlockId}" not found.` };
 
+      // Cycle detection
+      let anc = parent;
+      while (anc) {
+        if (anc.id === childBlockId) {
+          return { ok: false, error: 'Cannot connect a block inside one of its own descendants (cycle detected).' };
+        }
+        anc = anc.getParent?.() || null;
+      }
+
       const parentDef = this._knowledge.discoverBlock(parent.type);
       const childDef = this._knowledge.discoverBlock(child.type);
-      if (parentDef && childDef) {
-        const reason = this._validateConnection(parentDef, childDef, connectionType, inputName);
-        if (reason) return { ok: false, error: reason };
+      if (!parentDef || !childDef) {
+        return { ok: false, error: 'Cannot validate unknown block opcodes for connection.' };
       }
+
+      const intent = this._resolveConnectionIntent(parentDef, connectionType, inputName);
+      if (intent.error) return { ok: false, error: intent.error };
+      resolvedType = intent.resolvedType;
+      resolvedInputName = intent.resolvedInputName;
+
+      const reason = this._validateConnection(parentDef, childDef, resolvedType, resolvedInputName);
+      if (reason) return { ok: false, error: reason };
 
       let parentConn = null;
       let childConn = null;
-      let resolvedInputName = inputName;
 
-      if (connectionType === 'next') {
+      if (resolvedType === 'next') {
         parentConn = parent.nextConnection;
         childConn = child.previousConnection;
-      } else if (connectionType === 'statement') {
-        if (!resolvedInputName && parentDef) {
-          resolvedInputName = parentDef.inputs.find((i) => i.type === 'statement')?.name || 'SUBSTACK';
+      } else if (resolvedType === 'statement') {
+        const inputObj = parent.getInput?.(resolvedInputName) || null;
+        if (!inputObj || inputObj.type !== BLOCKLY_STATEMENT_INPUT) {
+          return { ok: false, error: `Runtime input "${resolvedInputName}" on "${parent.type}" is not a statement input.` };
         }
-        parentConn = parent.getInput?.(resolvedInputName)?.connection || null;
+        parentConn = inputObj.connection || null;
         childConn = child.previousConnection;
-      } else if (connectionType === 'value' || connectionType === 'boolean') {
-        parentConn = parent.getInput?.(resolvedInputName)?.connection || null;
+      } else if (resolvedType === 'value' || resolvedType === 'boolean') {
+        const inputObj = parent.getInput?.(resolvedInputName) || null;
+        if (!inputObj || inputObj.type !== BLOCKLY_VALUE_INPUT) {
+          return { ok: false, error: `Runtime input "${resolvedInputName}" on "${parent.type}" is not a value/boolean input.` };
+        }
+        parentConn = inputObj.connection || null;
         childConn = child.outputConnection;
       }
 
       if (!parentConn || !childConn) {
-        return { ok: false, error: `Incompatible ${connectionType} connection between "${parent.type}" and "${child.type}".` };
+        return {
+          ok: false,
+          error: `Incompatible ${resolvedType} connection between "${parent.type}" and "${child.type}".`
+        };
       }
 
       if (typeof parentConn.canConnectWithReason_ === 'function') {
@@ -912,7 +1210,14 @@ export class WorkspaceController {
       backend.Blockly?.Events?.setGroup?.(true);
       try {
         if (child.getParent?.()) {
-          child.unplug?.(false);
+          child.unplug?.(Boolean(healOldStack));
+        }
+        if (
+          healOldStack &&
+          (resolvedType === 'next' || resolvedType === 'statement') &&
+          child.nextConnection?.targetConnection
+        ) {
+          child.nextConnection.disconnect?.();
         }
         parentConn.connect(childConn);
       } finally {
@@ -925,56 +1230,208 @@ export class WorkspaceController {
       if (!parent) return { ok: false, error: `Parent block "${parentBlockId}" not found.` };
       if (!child) return { ok: false, error: `Child block "${childBlockId}" not found.` };
 
+      // Cycle detection
+      let ancId = parentBlockId;
+      const seenAnc = new Set();
+      while (ancId && !seenAnc.has(ancId)) {
+        seenAnc.add(ancId);
+        if (ancId === childBlockId) {
+          return { ok: false, error: 'Cannot connect a block inside one of its own descendants (cycle detected).' };
+        }
+        ancId = blocksMap[ancId]?.parent || null;
+      }
+
       const parentDef = this._knowledge.discoverBlock(parent.opcode);
       const childDef = this._knowledge.discoverBlock(child.opcode);
       if (!parentDef || !childDef) {
         return { ok: false, error: 'Cannot validate unknown block opcodes for connection.' };
       }
 
-      const reason = this._validateConnection(parentDef, childDef, connectionType, inputName);
+      const intent = this._resolveConnectionIntent(parentDef, connectionType, inputName);
+      if (intent.error) return { ok: false, error: intent.error };
+      resolvedType = intent.resolvedType;
+      resolvedInputName = intent.resolvedInputName;
+
+      const reason = this._validateConnection(parentDef, childDef, resolvedType, resolvedInputName);
       if (reason) return { ok: false, error: reason };
 
-      let resolvedInputName = inputName;
-      if (connectionType === 'statement' && !resolvedInputName) {
-        resolvedInputName = parentDef.inputs.find((i) => i.type === 'statement')?.name || 'SUBSTACK';
-      }
+      const detachPos = {
+        x: (Number.isFinite(parent.x) ? parent.x : 60) + 40,
+        y: (Number.isFinite(parent.y) ? parent.y : 60) + 40
+      };
 
-      // Detach child from any previous parent first
-      const oldParent = child.parent || undefined;
-      let oldInput;
-      if (oldParent && blocksMap[oldParent]) {
-        for (const [k, v] of Object.entries(blocksMap[oldParent].inputs || {})) {
-          if (v?.block === childBlockId) {
-            oldInput = k;
-            break;
+      // Detach child cleanly first (optionally healing its old stack)
+      this._vmDetachBlock(blocksMap, backend.target.blocks, childBlockId, Boolean(healOldStack), detachPos);
+
+      if (resolvedType === 'value' || resolvedType === 'boolean') {
+        const currentOccupantId = parent.inputs?.[resolvedInputName]?.block || null;
+        if (
+          currentOccupantId &&
+          currentOccupantId !== childBlockId &&
+          blocksMap[currentOccupantId] &&
+          !blocksMap[currentOccupantId].shadow
+        ) {
+          this._vmDetachBlock(blocksMap, backend.target.blocks, currentOccupantId, false, detachPos);
+        }
+
+        backend.target.blocks.moveBlock({
+          id: childBlockId,
+          newParent: parentBlockId,
+          newInput: resolvedInputName
+        });
+        if (blocksMap[childBlockId]) {
+          blocksMap[childBlockId].topLevel = false;
+        }
+      } else {
+        const targetOccupantId =
+          resolvedType === 'next' ? parent.next : parent.inputs?.[resolvedInputName]?.block || null;
+        const hasOccupant =
+          Boolean(targetOccupantId) &&
+          targetOccupantId !== childBlockId &&
+          Boolean(blocksMap[targetOccupantId]) &&
+          !blocksMap[targetOccupantId].shadow;
+
+        if (hasOccupant) {
+          backend.target.blocks.moveBlock({
+            id: targetOccupantId,
+            oldParent: parentBlockId,
+            oldInput: resolvedType === 'next' ? undefined : resolvedInputName,
+            newCoordinate: detachPos
+          });
+          if (blocksMap[targetOccupantId]) {
+            blocksMap[targetOccupantId].topLevel = true;
+          }
+        }
+
+        backend.target.blocks.moveBlock({
+          id: childBlockId,
+          newParent: parentBlockId,
+          newInput: resolvedType === 'next' ? undefined : resolvedInputName
+        });
+        if (blocksMap[childBlockId]) {
+          blocksMap[childBlockId].topLevel = false;
+        }
+
+        if (hasOccupant) {
+          let tail = blocksMap[childBlockId];
+          const visitedTail = new Set();
+          while (tail?.next && blocksMap[tail.next] && !visitedTail.has(tail.id)) {
+            visitedTail.add(tail.id);
+            tail = blocksMap[tail.next];
+          }
+          const tailDef = tail ? this._knowledge.discoverBlock(tail.opcode) : null;
+          if (tail && (!tailDef || tailDef.hasNext !== false)) {
+            backend.target.blocks.moveBlock({
+              id: targetOccupantId,
+              newParent: tail.id
+            });
+            if (blocksMap[targetOccupantId]) {
+              blocksMap[targetOccupantId].topLevel = false;
+            }
           }
         }
       }
-
-      backend.target.blocks.moveBlock({
-        id: childBlockId,
-        oldParent,
-        oldInput,
-        newParent: parentBlockId,
-        newInput: connectionType === 'next' ? undefined : resolvedInputName
-      });
     }
 
     this._flushEvents(backend);
     const verifiedParent = await this.inspectBlock({ blockId: parentBlockId, targetName });
     const verifiedChild = await this.inspectBlock({ blockId: childBlockId, targetName });
 
-    if (verifiedChild.block?.parentId !== parentBlockId) {
-      return { ok: false, error: 'Connection did not persist after verification.' };
+    if (!verifiedParent.ok || !verifiedChild.ok) {
+      return { ok: false, error: 'Connection could not be inspected after mutation.' };
+    }
+
+    if (verifiedChild.block.parentId !== parentBlockId) {
+      return {
+        ok: false,
+        error: `Connection failed verification: expected parent "${parentBlockId}", got "${verifiedChild.block.parentId}".`
+      };
+    }
+
+    const expectedSlot = resolvedType === 'next' ? 'next' : resolvedInputName;
+    if (resolvedType === 'next') {
+      if (verifiedParent.block.nextId !== childBlockId) {
+        return {
+          ok: false,
+          error: `Connection slot mismatch: child "${childBlockId}" was not attached to "${parentBlockId}.next".`
+        };
+      }
+    } else {
+      const actualSlotChildId = verifiedParent.block.inputs?.[resolvedInputName]?.blockId || null;
+      if (actualSlotChildId !== childBlockId) {
+        return {
+          ok: false,
+          error: `Connection slot mismatch: child "${childBlockId}" was not attached to input "${resolvedInputName}" on "${parentBlockId}".`
+        };
+      }
     }
 
     return {
       ok: true,
       parentBlockId,
       childBlockId,
-      connectionType,
+      connectionType: resolvedType,
+      inputName: resolvedInputName,
+      slot: expectedSlot,
       parent: verifiedParent.block,
       child: verifiedChild.block
+    };
+  }
+
+  async detachBlock({ blockId, healStack = false, targetName = '' } = {}) {
+    const guard = this._assertCanMutate('detach block');
+    if (!guard.allowed) return { ok: false, ...guard };
+
+    if (!blockId || typeof blockId !== 'string') {
+      return { ok: false, error: 'blockId is required.' };
+    }
+
+    const backend = await this._resolveBackend(targetName);
+    if (backend.mode === 'none') return { ok: false, error: backend.error };
+
+    if (backend.mode === 'blockly') {
+      const block = backend.workspace.getBlockById?.(blockId);
+      if (!block) return { ok: false, error: `Block "${blockId}" not found.` };
+      if (block.isShadow?.()) {
+        return { ok: false, error: 'Cannot detach a shadow block directly.' };
+      }
+      backend.Blockly?.Events?.setGroup?.(true);
+      try {
+        if (block.getParent?.()) {
+          block.unplug?.(Boolean(healStack));
+        }
+        if (healStack && block.nextConnection?.targetConnection) {
+          block.nextConnection.disconnect?.();
+        }
+        const pos = this._findNonOverlappingPosition(backend);
+        const xy = block.getRelativeToSurfaceXY?.() || { x: 0, y: 0 };
+        if (xy.x === 0 && xy.y === 0) {
+          block.moveBy?.(pos.x, pos.y);
+        }
+      } finally {
+        backend.Blockly?.Events?.setGroup?.(false);
+      }
+    } else {
+      const blocksMap = backend.target.blocks._blocks || {};
+      const block = blocksMap[blockId];
+      if (!block) return { ok: false, error: `Block "${blockId}" not found.` };
+      if (block.shadow) {
+        return { ok: false, error: 'Cannot detach a shadow block directly.' };
+      }
+      const pos = this._findNonOverlappingPosition(backend);
+      this._vmDetachBlock(blocksMap, backend.target.blocks, blockId, Boolean(healStack), pos);
+    }
+
+    this._flushEvents(backend);
+    const verified = await this.inspectBlock({ blockId, targetName });
+    if (!verified.ok || verified.block.parentId !== null) {
+      return { ok: false, error: `Failed to verify detachment of block "${blockId}".` };
+    }
+
+    return {
+      ok: true,
+      blockId,
+      block: verified.block
     };
   }
 

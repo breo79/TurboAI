@@ -1,6 +1,6 @@
 /**
- * Milestone 1 architectural scaffold for future MCP (Model Context Protocol) integration.
- * Full MCP server transport and tool execution are intentionally deferred to a later milestone.
+ * Architectural scaffold for future MCP (Model Context Protocol) integration.
+ * Full MCP server transport and tool execution are deferred to a future release.
  */
 
 export class MCPManager {
@@ -35,7 +35,7 @@ export class MCPManager {
     }
     return {
       allowed: false,
-      reason: 'MCP integration is not active in this milestone.'
+      reason: 'MCP integration is not active yet.'
     };
   }
 }

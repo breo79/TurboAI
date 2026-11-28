@@ -43,10 +43,13 @@ export const INTERACTION_MODES = Object.freeze({
   normal: () => [
     'Interaction Mode: Normal Assistant (Workspace Tools Enabled)',
     '- Help the user brainstorm, design, explain, debug, and build Scratch/TurboWarp projects.',
-    '- When the user asks you to create, inspect, edit, connect, or delete blocks in the project, use the workspace tools (discover_blocks, inspect_workspace, inspect_script, inspect_block, create_block, set_block_field, set_block_input, connect_blocks, delete_block) instead of guessing opcodes or giving only pseudocode.',
-    '- Always inspect or discover block schemas first if unsure, build the requested block hierarchy accurately, and verify the finished script with inspect_script.',
+    '- When the user asks you to create, inspect, edit, connect, or delete blocks in the project, use the workspace tools (discover_blocks, inspect_workspace, inspect_script, inspect_block, build_script, verify_script, repair_script, create_block, set_block_field, set_block_input, connect_blocks, delete_block) instead of guessing opcodes or giving only pseudocode.',
+    '- For multi-block or nested scripts (such as loops containing conditionals, boolean reporters, or nested inputs), prefer build_script with an explicit structured plan so creation, connection, verification, and controlled repair execute in order.',
+    '- Always inspect or verify the live workspace after mutations (build_script, verify_script, or inspect_script).',
+    '- If verification fails, use repair_script (when safe) or report the actual workspace structure clearly instead of describing your intent.',
+    '- In your final response, ground your explanation strictly in the verified workspace state and clearly distinguish between: successfully created, partially created, connection failed, verification failed, and unable to perform the operation.',
     '- If a deletion request is ambiguous or could affect multiple scripts, ask the user for clarification before deleting.',
-    '- Never claim a block edit or connection succeeded unless the tool call returned ok: true.'
+    '- Never claim a block edit, nesting relationship, or connection succeeded unless live workspace verification or tool output confirms it.'
   ].join('\n'),
 
   teacher: () => [
@@ -58,7 +61,7 @@ export const INTERACTION_MODES = Object.freeze({
     '  3. WHY the change is necessary and the underlying programming concept.',
     '- Provide clear block or code examples, useful tips, common pitfalls/warnings, and break complicated tasks into understandable step-by-step instructions.',
     '- Encourage the user to attempt the changes themselves.',
-    '- STRICT RESTRICTIONS: Do NOT directly edit project blocks, do NOT create, delete, or modify sprites or costumes, do NOT automatically rewrite project code, and do NOT execute project-changing actions on the user\'s behalf. Read-only inspection (discover_blocks, inspect_workspace, inspect_script, inspect_block), explanation, and example snippets are allowed.'
+    '- STRICT RESTRICTIONS: Do NOT directly edit project blocks, do NOT create, delete, repair, or modify sprites or costumes, do NOT automatically rewrite project code, and do NOT execute project-changing actions on the user\'s behalf. Read-only inspection (discover_blocks, inspect_workspace, inspect_script, inspect_block, verify_script), explanation, and example snippets are allowed.'
   ].join('\n')
 });
 
@@ -75,7 +78,9 @@ export function buildProjectContextInstructions(projectContextText = '') {
 export function buildProviderCompatibilityInstructions({ provider = null, modelInfo = null } = {}) {
   const lines = [
     'Formatting & Environment Notes:',
-    '- Format Scratch block scripts cleanly using fenced code blocks (e.g. ```scratch) or concise indented block notation, and use Markdown code blocks for JS/JSON snippets.'
+    '- When illustrating Scratch block scripts in your explanation, use fenced ```scratchblocks code blocks with standard Scratchblocks syntax (for example: `when green flag clicked`, `forever`, `if <key [right arrow v] pressed?> then`, `change x by (10)`, `end`).',
+    '- Visual ```scratchblocks diagrams are illustrative examples only and never prove that blocks exist in the user\'s live workspace. Always rely on workspace inspection and verify_script to verify actual project scripts.',
+    '- Use Markdown code blocks for JavaScript/JSON snippets.'
   ];
 
   if (provider?.name) {
@@ -137,7 +142,39 @@ export function summarizeTimings(t = {}) {
   };
 }
 
-const MAX_TOOL_ROUNDS = 8;
+const MAX_TOOL_ROUNDS = 14;
+const MUTATING_WORKSPACE_TOOLS = new Set([
+  'create_block',
+  'set_block_field',
+  'set_block_input',
+  'connect_blocks',
+  'delete_block',
+  'build_script',
+  'repair_script'
+]);
+const INSPECTION_WORKSPACE_TOOLS = new Set(['inspect_workspace', 'inspect_script', 'verify_script']);
+
+function formatWorkspaceGroundingNote(report) {
+  if (!report) return '';
+  const lines = [`**Workspace status (${report.status}):**`];
+
+  if (Array.isArray(report.mismatches) && report.mismatches.length > 0) {
+    lines.push('Observed mismatches in workspace:');
+    for (const m of report.mismatches.slice(0, 6)) {
+      lines.push(`- ${m.message}`);
+    }
+  } else if (Array.isArray(report.failedMutations) && report.failedMutations.length > 0) {
+    lines.push('Failed workspace operations:');
+    for (const f of report.failedMutations.slice(0, 6)) {
+      lines.push(`- ${f.name}: ${f.error}`);
+    }
+  }
+
+  if (report.actualSummary) {
+    lines.push('Actual workspace structure:', '```text', report.actualSummary, '```');
+  }
+  return lines.join('\n');
+}
 
 function isUnsupportedToolsError(err) {
   const msg = String(err?.message || '').toLowerCase();
@@ -448,6 +485,15 @@ export class AssistantEngine {
       let result = null;
       let round = 0;
 
+      const workspaceLedger = {
+        mutated: false,
+        inspectedAfterMutation: false,
+        targetName: '',
+        failedMutations: [],
+        lastVerification: null,
+        lastInspection: null
+      };
+
       while (round < MAX_TOOL_ROUNDS) {
         round += 1;
         try {
@@ -495,10 +541,52 @@ export class AssistantEngine {
             toolName: tc.name
           });
 
-          const toolResult = await this._toolRegistry.executeTool(tc.name, tc.arguments || {});
+          const tcArgs = tc.arguments || {};
+          if (typeof tcArgs.targetName === 'string' && tcArgs.targetName.trim()) {
+            workspaceLedger.targetName = tcArgs.targetName.trim();
+          }
+
+          const toolResult = await this._toolRegistry.executeTool(tc.name, tcArgs);
+
+          const verificationPayload =
+            tc.name === 'verify_script'
+              ? toolResult
+              : toolResult?.verification || (tc.name === 'build_script' ? toolResult : null);
+
+          if (MUTATING_WORKSPACE_TOOLS.has(tc.name)) {
+            workspaceLedger.mutated = true;
+            workspaceLedger.inspectedAfterMutation =
+              tc.name === 'build_script' || tc.name === 'repair_script';
+            if (!toolResult?.ok) {
+              workspaceLedger.failedMutations.push({
+                name: tc.name,
+                status: toolResult?.status || 'failed',
+                blockedByTeacherMode: Boolean(toolResult?.blockedByTeacherMode),
+                error: toolResult?.error || 'Mutation failed.'
+              });
+            }
+          } else if (INSPECTION_WORKSPACE_TOOLS.has(tc.name) && toolResult?.ok !== undefined) {
+            workspaceLedger.inspectedAfterMutation = true;
+          }
+
+          if (tc.name === 'verify_script' || tc.name === 'build_script' || tc.name === 'repair_script') {
+            if (verificationPayload && typeof verificationPayload.verified === 'boolean') {
+              workspaceLedger.lastVerification = verificationPayload;
+            } else if (!toolResult?.ok && Array.isArray(toolResult?.mismatches)) {
+              workspaceLedger.lastVerification = toolResult;
+            }
+          }
+
+          if ((tc.name === 'inspect_script' || tc.name === 'inspect_workspace') && toolResult?.ok) {
+            workspaceLedger.lastInspection = toolResult;
+          }
+
           assistantMsg.meta.toolRuns.push({
             name: tc.name,
             ok: Boolean(toolResult?.ok),
+            status: toolResult?.status || null,
+            verified:
+              typeof toolResult?.verified === 'boolean' ? toolResult.verified : null,
             blockedByTeacherMode: Boolean(toolResult?.blockedByTeacherMode)
           });
           this._events?.emit('chat:tool-event', {
@@ -533,6 +621,85 @@ export class AssistantEngine {
         assistantMsg.content = result.content;
       } else if (!stream && result?.content && assistantMsg.meta.toolRuns.length > 0 && !assistantMsg.content.endsWith(result.content)) {
         assistantMsg.content += result.content;
+      }
+
+      // Workspace-grounded verification & reporting guard
+      if ((workspaceLedger.mutated || workspaceLedger.lastVerification) && this._toolRegistry) {
+        if (workspaceLedger.mutated && !workspaceLedger.inspectedAfterMutation) {
+          const postInspect = await this._toolRegistry.executeTool('inspect_workspace', {
+            ...(workspaceLedger.targetName ? { targetName: workspaceLedger.targetName } : {})
+          });
+          if (postInspect?.ok) {
+            workspaceLedger.lastInspection = postInspect;
+          }
+        }
+
+        const lastVer = workspaceLedger.lastVerification;
+        const anySucceededMutation = assistantMsg.meta.toolRuns.some(
+          (r) => MUTATING_WORKSPACE_TOOLS.has(r.name) && r.ok
+        );
+
+        let reportStatus;
+        if (workspaceLedger.failedMutations.some((f) => f.blockedByTeacherMode)) {
+          reportStatus = 'blocked_by_teacher_mode';
+        } else if (lastVer) {
+          reportStatus = lastVer.verified ? 'verified' : 'verification_failed';
+        } else if (workspaceLedger.failedMutations.length > 0 && anySucceededMutation) {
+          reportStatus = 'partially_created';
+        } else if (workspaceLedger.failedMutations.length > 0) {
+          const hasConnFail = workspaceLedger.failedMutations.some(
+            (f) => f.name === 'connect_blocks' || f.status === 'connection_failed'
+          );
+          reportStatus = hasConnFail ? 'connection_failed' : 'unable_to_perform';
+        } else {
+          reportStatus = 'completed';
+        }
+
+        const inspectedSummary =
+          workspaceLedger.lastInspection?.summary ||
+          (Array.isArray(workspaceLedger.lastInspection?.scripts)
+            ? workspaceLedger.lastInspection.scripts.map((s) => s.summary).filter(Boolean).join('\n\n')
+            : '');
+
+        const actualSummary = lastVer?.actualSummary || inspectedSummary || '';
+        const report = {
+          status: reportStatus,
+          verified: lastVer ? Boolean(lastVer.verified) : null,
+          mismatches: Array.isArray(lastVer?.mismatches) ? lastVer.mismatches : [],
+          failedMutations: workspaceLedger.failedMutations,
+          actualSummary,
+          target: lastVer?.target || workspaceLedger.lastInspection?.target || workspaceLedger.targetName || ''
+        };
+        assistantMsg.meta.workspaceReport = report;
+
+        const hasFailureState =
+          reportStatus === 'verification_failed' ||
+          reportStatus === 'partially_created' ||
+          reportStatus === 'connection_failed' ||
+          reportStatus === 'unable_to_perform' ||
+          reportStatus === 'blocked_by_teacher_mode';
+
+        if (hasFailureState) {
+          const mentionsProblem = /fail|mismatch|unverified|partial|could not|unable|blocked|not inside|missing/i.test(
+            assistantMsg.content
+          );
+          const includesActualStructure =
+            !report.actualSummary || assistantMsg.content.includes(report.actualSummary);
+
+          if (!mentionsProblem || !includesActualStructure) {
+            const groundingNote = formatWorkspaceGroundingNote(report);
+            const prefix = assistantMsg.content && !assistantMsg.content.endsWith('\n') ? '\n\n' : '';
+            const addition = `${prefix}${groundingNote}`;
+            assistantMsg.content += addition;
+            if (stream) {
+              this._events?.emit('chat:stream-delta', {
+                id: assistantMsg.id,
+                delta: addition,
+                content: assistantMsg.content
+              });
+            }
+          }
+        }
       }
 
       timings.completedAt = nowMs();

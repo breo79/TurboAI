@@ -1,4 +1,5 @@
 import { copyToClipboard, parseMarkdownBlocks } from '../core/utils.js';
+import { isScratchblocksLanguage } from '../features/scratchblocks.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -128,9 +129,100 @@ function renderInlineNodes(tokens) {
 }
 
 /**
- * Safely render markdown text into Shadow DOM nodes with copyable code blocks.
+ * Render a single parsed Markdown AST block into a DOM element (plus optional
+ * interactive controller for Scratchblocks diagrams).
  */
-export function renderMarkdown(text) {
+export function renderMarkdownBlock(
+  block,
+  { scratchblocksRenderer = null, isStreaming = false, containerWidth = 340, shadowRoot = null } = {}
+) {
+  if (!block) {
+    return { element: el('div'), blockController: null };
+  }
+
+  if (block.type === 'code') {
+    if (scratchblocksRenderer && isScratchblocksLanguage(block.lang)) {
+      const sbCtrl = scratchblocksRenderer.createBlockElement(block.code, {
+        closed: block.closed !== false,
+        isStreaming,
+        containerWidth,
+        shadowRoot
+      });
+      return { element: sbCtrl.element, blockController: sbCtrl };
+    }
+
+    const copyBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'ta-code-copy',
+        title: 'Copy code'
+      },
+      createIcon('copy', 13),
+      el('span', { textContent: 'Copy' })
+    );
+
+    copyBtn.addEventListener('click', async () => {
+      const ok = await copyToClipboard(block.code);
+      copyBtn.replaceChildren(
+        createIcon(ok ? 'check' : 'warning', 13),
+        el('span', { textContent: ok ? 'Copied!' : 'Failed' })
+      );
+      setTimeout(() => {
+        copyBtn.replaceChildren(
+          createIcon('copy', 13),
+          el('span', { textContent: 'Copy' })
+        );
+      }, 1600);
+    });
+
+    const codeWrap = el(
+      'div',
+      { className: 'ta-code-block' },
+      el(
+        'div',
+        { className: 'ta-code-header' },
+        el('span', { className: 'ta-code-lang', textContent: block.lang || 'code' }),
+        copyBtn
+      ),
+      el('pre', { className: 'ta-code-pre' }, el('code', { textContent: block.code }))
+    );
+    return { element: codeWrap, blockController: null };
+  }
+
+  if (block.type === 'heading') {
+    const tag = `h${Math.min(6, Math.max(1, block.level))}`;
+    const heading = el(tag, { className: 'ta-md-heading' });
+    heading.appendChild(renderInlineNodes(block.tokens));
+    return { element: heading, blockController: null };
+  }
+
+  if (block.type === 'blockquote') {
+    const quote = el('blockquote', { className: 'ta-md-quote' });
+    quote.appendChild(renderInlineNodes(block.tokens));
+    return { element: quote, blockController: null };
+  }
+
+  if (block.type === 'list') {
+    const listEl = el(block.ordered ? 'ol' : 'ul', { className: 'ta-md-list' });
+    for (const itemTokens of block.items) {
+      const li = el('li');
+      li.appendChild(renderInlineNodes(itemTokens));
+      listEl.appendChild(li);
+    }
+    return { element: listEl, blockController: null };
+  }
+
+  const p = el('p', { className: 'ta-md-p' });
+  p.appendChild(renderInlineNodes(block.tokens));
+  return { element: p, blockController: null };
+}
+
+/**
+ * Safely render markdown text into Shadow DOM nodes with copyable code blocks
+ * and optional visual Scratchblocks rendering.
+ */
+export function renderMarkdown(text, options = {}) {
   const container = el('div', { className: 'ta-markdown' });
   const blocks = parseMarkdownBlocks(text);
 
@@ -140,66 +232,8 @@ export function renderMarkdown(text) {
   }
 
   for (const block of blocks) {
-    if (block.type === 'code') {
-      const copyBtn = el(
-        'button',
-        {
-          type: 'button',
-          className: 'ta-code-copy',
-          title: 'Copy code'
-        },
-        createIcon('copy', 13),
-        el('span', { textContent: 'Copy' })
-      );
-
-      copyBtn.addEventListener('click', async () => {
-        const ok = await copyToClipboard(block.code);
-        copyBtn.replaceChildren(
-          createIcon(ok ? 'check' : 'warning', 13),
-          el('span', { textContent: ok ? 'Copied!' : 'Failed' })
-        );
-        setTimeout(() => {
-          copyBtn.replaceChildren(
-            createIcon('copy', 13),
-            el('span', { textContent: 'Copy' })
-          );
-        }, 1600);
-      });
-
-      const codeWrap = el(
-        'div',
-        { className: 'ta-code-block' },
-        el(
-          'div',
-          { className: 'ta-code-header' },
-          el('span', { className: 'ta-code-lang', textContent: block.lang || 'code' }),
-          copyBtn
-        ),
-        el('pre', { className: 'ta-code-pre' }, el('code', { textContent: block.code }))
-      );
-      container.appendChild(codeWrap);
-    } else if (block.type === 'heading') {
-      const tag = `h${Math.min(6, Math.max(1, block.level))}`;
-      const heading = el(tag, { className: 'ta-md-heading' });
-      heading.appendChild(renderInlineNodes(block.tokens));
-      container.appendChild(heading);
-    } else if (block.type === 'blockquote') {
-      const quote = el('blockquote', { className: 'ta-md-quote' });
-      quote.appendChild(renderInlineNodes(block.tokens));
-      container.appendChild(quote);
-    } else if (block.type === 'list') {
-      const listEl = el(block.ordered ? 'ol' : 'ul', { className: 'ta-md-list' });
-      for (const itemTokens of block.items) {
-        const li = el('li');
-        li.appendChild(renderInlineNodes(itemTokens));
-        listEl.appendChild(li);
-      }
-      container.appendChild(listEl);
-    } else if (block.type === 'paragraph') {
-      const p = el('p', { className: 'ta-md-p' });
-      p.appendChild(renderInlineNodes(block.tokens));
-      container.appendChild(p);
-    }
+    const { element } = renderMarkdownBlock(block, options);
+    container.appendChild(element);
   }
 
   return container;
@@ -754,6 +788,18 @@ export const UI_STYLES = `
   color: #fcd34d;
 }
 
+.ta-meta-tag-verified {
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.38);
+  color: #86efac;
+}
+
+.ta-meta-tag-failed {
+  background: rgba(255, 76, 76, 0.16);
+  border-color: rgba(255, 76, 76, 0.45);
+  color: #fca5a5;
+}
+
 .ta-stream-placeholder {
   display: inline-flex;
   align-items: center;
@@ -977,6 +1023,69 @@ export const UI_STYLES = `
   font-size: 12px;
   line-height: 1.45;
   color: #e6e6e6;
+}
+
+/* Scratchblocks visual block cards */
+.ta-sb-card {
+  margin: 7px 0;
+  border-radius: 8px;
+  border: 1px solid #3c3c3c;
+  background: #171717;
+  overflow: hidden;
+}
+.ta-sb-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  background: #202020;
+  border-bottom: 1px solid #303030;
+}
+.ta-sb-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.ta-sb-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #e5e5e5;
+}
+.ta-sb-example-badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(76, 151, 255, 0.14);
+  border: 1px solid rgba(76, 151, 255, 0.35);
+  color: #93c5fd;
+}
+.ta-sb-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.ta-sb-viewport {
+  padding: 9px 11px;
+  background: #141414;
+  overflow-x: auto;
+  max-width: 100%;
+}
+.ta-sb-viewport svg {
+  display: block;
+  max-width: none;
+}
+.ta-sb-fallback-note,
+.ta-sb-streaming-note {
+  padding: 5px 10px;
+  font-size: 11px;
+  color: #a8a8a8;
+  background: #161616;
+  border-bottom: 1px solid #282828;
 }
 
 /* Settings view */

@@ -28,7 +28,11 @@ TurboAI/
 │   └── features/
 │       ├── project.js         # Read-only Scratch VM inspector & mutation safety guard
 │       ├── scratch-knowledge.js # Scratch 3.0 programming knowledge & runtime block discovery
+│       ├── scratchblocks.js   # Visual Scratchblocks SVG rendering, caching & fallback
 │       ├── workspace.js       # Blockly + VM workspace inspection, creation, editing & deletion
+│       ├── script-planner.js  # Dependency-aware script construction planning & execution
+│       ├── script-verifier.js # Workspace-grounded structural verification against live blocks
+│       ├── script-repair.js   # Controlled, non-duplicating surgical script repair
 │       ├── tools.js           # Validated AI workspace tool registry
 │       └── mcp.js             # Future MCP integration scaffold
 ├── build/                     # Generated standalone bundles
@@ -78,7 +82,16 @@ Models are discovered dynamically from each provider's live catalog (no hardcode
 
 - **Live Streaming**: OpenAI, OpenRouter, and Google Gemini responses stream incrementally via Server-Sent Events (SSE) with coalesced Markdown updates and `AbortController` cancellation (**Stop** preserves already received text).
 - **TurboWarp Dark Theme & Movable Window**: The Shadow DOM drawer matches TurboWarp's dark theme, can be dragged by its header bar, resized from its edges/bottom corners, stays clamped within the viewport, and persists its last size/position.
-- **Scratch Workspace Interaction**: TurboAI can inspect existing scripts, discover registered Scratch/TurboWarp block schemas, and create, edit, connect, and delete blocks via validated workspace tools (`ScratchBlocks` + VM fallback). **Teacher Mode** strictly blocks all workspace mutations at both the tool registry and mutation layer.
+- **Scratch Workspace Interaction**: TurboAI can inspect existing scripts, discover registered Scratch/TurboWarp block schemas, build nested scripts from dependency-aware construction plans (`build_script`), verify actual workspace hierarchy (`verify_script`), perform controlled non-duplicating repair (`repair_script`), and ground responses strictly in live workspace state. **Teacher Mode** strictly blocks all workspace mutations and repair at every layer.
+- **Visual Scratchblocks Rendering**: Fenced `scratchblocks` / `scratch` examples in chat responses render into crisp Scratch 3.0 SVG block cards inside Shadow DOM with a bounded LRU SVG cache, deferred closed-fence rendering during streaming, input-size guards, safe text fallback, Source/Blocks toggle, responsive resize scaling, and a clear **Visual Example** badge distinguishing illustrative examples from live workspace verification.
+
+## Privacy & Generic Defaults
+
+As a permanent project requirement for public distribution, TurboAI source files, system prompts, knowledge guides, default settings, build banners, metadata, and generated bundles must remain free of developer-specific personal information, biographical details, private conversation references, or local environment identifiers.
+
+## Third-Party Licenses
+
+- **scratchblocks** (https://github.com/scratchblocks/scratchblocks) — Copyright © 2013–2021 Tim Radvan, licensed under the MIT License.
 
 ## Future Architecture
 

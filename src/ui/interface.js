@@ -37,13 +37,14 @@ export function attachKeyboardIsolation(element) {
  * and supports dragging, multi-edge resizing, and viewport-clamped persistence.
  */
 export class TurboAIInterface {
-  constructor({ assistant, settings, providers, projectInspector, events, storage = null }) {
+  constructor({ assistant, settings, providers, projectInspector, events, storage = null, scratchblocksRenderer = null }) {
     this._assistant = assistant;
     this._settings = settings;
     this._providers = providers;
     this._projectInspector = projectInspector;
     this._events = events;
     this._storage = storage;
+    this._scratchblocksRenderer = scratchblocksRenderer;
 
     this._mounted = false;
     this._open = false;
@@ -171,6 +172,8 @@ export class TurboAIInterface {
       providers: this._providers,
       projectInspector: this._projectInspector,
       events: this._events,
+      scratchblocksRenderer: this._scratchblocksRenderer,
+      shadowRoot: this._shadow,
       onOpenSettings: () => this.setTab('settings')
     });
 
@@ -242,6 +245,7 @@ export class TurboAIInterface {
     this._panel.classList.remove('ta-hidden');
     this._windowController?.clampToViewport();
     this.setTab(tab);
+    this._chatView?.handleContainerResize?.();
   }
 
   close() {

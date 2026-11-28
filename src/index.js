@@ -5,6 +5,10 @@ import { StorageService } from './core/storage.js';
 import { MCPManager } from './features/mcp.js';
 import { ProjectInspector } from './features/project.js';
 import { ScratchKnowledge } from './features/scratch-knowledge.js';
+import { ScratchblocksRenderer } from './features/scratchblocks.js';
+import { ScriptPlanner } from './features/script-planner.js';
+import { ScriptRepairer } from './features/script-repair.js';
+import { ScriptVerifier } from './features/script-verifier.js';
 import { WorkspaceToolRegistry } from './features/tools.js';
 import { WorkspaceController } from './features/workspace.js';
 import { GeminiProvider } from './providers/gemini.js';
@@ -50,10 +54,33 @@ const workspaceController = new WorkspaceController({
   getVm: () => Scratch.vm || null
 });
 
+const scriptVerifier = new ScriptVerifier({
+  knowledge: scratchKnowledge,
+  workspace: workspaceController
+});
+
+const scriptRepairer = new ScriptRepairer({
+  knowledge: scratchKnowledge,
+  workspace: workspaceController,
+  verifier: scriptVerifier,
+  settings
+});
+
+const scriptPlanner = new ScriptPlanner({
+  knowledge: scratchKnowledge,
+  workspace: workspaceController,
+  verifier: scriptVerifier,
+  repairer: scriptRepairer,
+  settings
+});
+
 const toolRegistry = new WorkspaceToolRegistry({
   knowledge: scratchKnowledge,
   workspace: workspaceController,
-  settings
+  settings,
+  verifier: scriptVerifier,
+  repairer: scriptRepairer,
+  planner: scriptPlanner
 });
 
 const mcpManager = new MCPManager({ events, settings });
@@ -66,13 +93,16 @@ const assistant = new AssistantEngine({
   toolRegistry
 });
 
+const scratchblocksRenderer = new ScratchblocksRenderer();
+
 const ui = new TurboAIInterface({
   assistant,
   settings,
   providers,
   projectInspector,
   events,
-  storage
+  storage,
+  scratchblocksRenderer
 });
 
 // Mount the isolated Shadow DOM launcher when running in a browser document.
@@ -195,7 +225,11 @@ if (typeof __TURBOAI_DEV__ !== 'undefined' && __TURBOAI_DEV__) {
     providers,
     projectInspector,
     scratchKnowledge,
+    scratchblocksRenderer,
     workspaceController,
+    scriptPlanner,
+    scriptVerifier,
+    scriptRepairer,
     toolRegistry,
     mcpManager,
     assistant,

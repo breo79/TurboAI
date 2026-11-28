@@ -15,14 +15,26 @@ import {
 import { parseMarkdownBlocks, sanitizeUrl } from '../src/core/utils.js';
 import { MCPManager } from '../src/features/mcp.js';
 import { ProjectInspector } from '../src/features/project.js';
-import { ScratchKnowledge } from '../src/features/scratch-knowledge.js';
+import { ScratchKnowledge, VERIFIED_SCRATCH_BLOCKS } from '../src/features/scratch-knowledge.js';
+import {
+  ScratchblocksRenderer,
+  computeResponsiveSvgSize,
+  isScratchblocksLanguage,
+  sanitizeScratchblocksSvg
+} from '../src/features/scratchblocks.js';
+import { ScriptPlanner } from '../src/features/script-planner.js';
+import { ScriptRepairer } from '../src/features/script-repair.js';
+import { ScriptVerifier } from '../src/features/script-verifier.js';
 import { WorkspaceToolRegistry } from '../src/features/tools.js';
 import { WorkspaceController } from '../src/features/workspace.js';
 import { GeminiProvider } from '../src/providers/gemini.js';
 import { OpenAIProvider } from '../src/providers/openai.js';
 import { OpenRouterProvider } from '../src/providers/openrouter.js';
 import { ProviderRegistry } from '../src/providers/provider.js';
+import { ChatView } from '../src/ui/chat.js';
+import { renderMarkdown } from '../src/ui/components.js';
 import { attachKeyboardIsolation } from '../src/ui/interface.js';
+import initScratchblocks from 'scratchblocks/index.js';
 import {
   PANEL_DEFAULT_WIDTH,
   PANEL_MIN_HEIGHT,
@@ -161,75 +173,11 @@ function createMockScratchEnvironment() {
   const blockDB = new Map();
   let nextSeq = 1;
 
-  function makeConn(sourceBlock, kind, check = null, inputName = null) {
-    return {
-      sourceBlock_: sourceBlock,
-      kind,
-      check_: check,
-      inputName,
-      targetConnection: null,
-      getSourceBlock: () => sourceBlock,
-      targetBlock: () => sourceBlock && connTarget(conn),
-      canConnectWithReason_(other) {
-        if (!other) return 1;
-        if (other.sourceBlock_ === sourceBlock) return 2;
-        if (kind === 'next' && other.kind !== 'prev') return 3;
-        if (kind === 'statement' && other.kind !== 'prev') return 3;
-        if (kind === 'value' && other.kind !== 'output') return 3;
-        return 0;
-      },
-      connect(other) {
-        if (conn.targetConnection) {
-          const prevTarget = conn.targetConnection;
-          prevTarget.targetConnection = null;
-          conn.targetConnection = null;
-        }
-        if (other.targetConnection) {
-          other.targetConnection.targetConnection = null;
-        }
-        conn.targetConnection = other;
-        other.targetConnection = conn;
-        syncBlockToVm(sourceBlock);
-        syncBlockToVm(other.sourceBlock_);
-      }
-    };
-    function connTarget(c) {
-      return c.targetConnection ? c.targetConnection.sourceBlock_ : null;
-    }
-    var conn = {
-      sourceBlock_: sourceBlock,
-      kind,
-      check_: check,
-      inputName,
-      targetConnection: null,
-      getSourceBlock: () => sourceBlock,
-      targetBlock: () => (conn.targetConnection ? conn.targetConnection.sourceBlock_ : null),
-      canConnectWithReason_(other) {
-        if (!other) return 1;
-        if (other.sourceBlock_ === sourceBlock) return 2;
-        if (kind === 'next' && other.kind !== 'prev') return 3;
-        if (kind === 'statement' && other.kind !== 'prev') return 3;
-        if (kind === 'value' && other.kind !== 'output') return 3;
-        return 0;
-      },
-      connect(other) {
-        if (conn.targetConnection && conn.targetConnection !== other) {
-          conn.targetConnection.targetConnection = null;
-        }
-        if (other.targetConnection && other.targetConnection !== conn) {
-          other.targetConnection.targetConnection = null;
-        }
-        conn.targetConnection = other;
-        other.targetConnection = conn;
-        syncAllToVm();
-      }
-    };
-  }
-
   function buildConn(sourceBlock, kind, check = null, inputName = null) {
     const conn = {
       sourceBlock_: sourceBlock,
       kind,
+      type: kind === 'next' || kind === 'statement' ? 3 : kind === 'prev' ? 4 : kind === 'value' ? 1 : 2,
       check_: check,
       inputName,
       targetConnection: null,
@@ -240,11 +188,24 @@ function createMockScratchEnvironment() {
         if (other.sourceBlock_ === sourceBlock) return 2;
         if ((kind === 'next' || kind === 'statement') && other.kind !== 'prev') return 3;
         if (kind === 'value' && other.kind !== 'output') return 3;
+        if (kind === 'prev' && other.kind !== 'next' && other.kind !== 'statement') return 3;
+        if (kind === 'output' && other.kind !== 'value') return 3;
         return 0;
+      },
+      disconnect() {
+        const other = conn.targetConnection;
+        if (!other) return;
+        conn.targetConnection = null;
+        other.targetConnection = null;
+        syncAllToVm();
       },
       connect(other) {
         if (conn.targetConnection && conn.targetConnection !== other) {
+          const prevBlock = conn.targetConnection.sourceBlock_;
           conn.targetConnection.targetConnection = null;
+          if (prevBlock && prevBlock.isShadow()) {
+            prevBlock.dispose(false);
+          }
         }
         if (other.targetConnection && other.targetConnection !== conn) {
           other.targetConnection.targetConnection = null;
@@ -344,56 +305,35 @@ function createMockScratchEnvironment() {
       block.inputList.push({
         name: undefined,
         type: 5,
-        fieldRow: [{ name, value_: defaultValue, getValue() { return this.value_; } }]
+        fieldRow: [{ name, value_: String(defaultValue), getValue() { return this.value_; } }]
       });
     };
 
-    if (opcode === 'event_whenflagclicked') {
-      block.nextConnection = buildConn(block, 'next');
-    } else if (opcode === 'control_forever') {
-      block.previousConnection = buildConn(block, 'prev');
-      block.inputList.push({
-        name: 'SUBSTACK',
-        type: 3,
-        fieldRow: [],
-        connection: buildConn(block, 'statement', null, 'SUBSTACK')
-      });
-    } else if (opcode === 'control_if') {
-      block.previousConnection = buildConn(block, 'prev');
-      block.nextConnection = buildConn(block, 'next');
-      block.inputList.push({
-        name: 'CONDITION',
-        type: 1,
-        fieldRow: [],
-        connection: buildConn(block, 'value', ['Boolean'], 'CONDITION')
-      });
-      block.inputList.push({
-        name: 'SUBSTACK',
-        type: 3,
-        fieldRow: [],
-        connection: buildConn(block, 'statement', null, 'SUBSTACK')
-      });
-    } else if (opcode === 'motion_turnleft' || opcode === 'motion_turnright' || opcode === 'motion_movesteps') {
-      const inpName = opcode === 'motion_movesteps' ? 'STEPS' : 'DEGREES';
-      block.previousConnection = buildConn(block, 'prev');
-      block.nextConnection = buildConn(block, 'next');
-      block.inputList.push({
-        name: inpName,
-        type: 1,
-        fieldRow: [],
-        connection: buildConn(block, 'value', null, inpName)
-      });
-    } else if (opcode === 'motion_setrotationstyle') {
-      block.previousConnection = buildConn(block, 'prev');
-      block.nextConnection = buildConn(block, 'next');
-      addFieldRow('STYLE', 'left-right');
-    } else if (opcode === 'math_number') {
-      block.outputConnection = buildConn(block, 'output', ['Number']);
-      addFieldRow('NUM', '15');
-    } else if (opcode === 'motion_xposition') {
-      block.outputConnection = buildConn(block, 'output', ['Number']);
-    } else if (opcode === 'sensing_mousedown') {
-      block.outputConnection = buildConn(block, 'output', ['Boolean']);
+    const def = VERIFIED_SCRATCH_BLOCKS[opcode];
+    if (def) {
+      if (def.hasPrevious) block.previousConnection = buildConn(block, 'prev');
+      if (def.hasNext) block.nextConnection = buildConn(block, 'next');
+      if (def.hasOutput) block.outputConnection = buildConn(block, 'output', def.outputType ? [def.outputType] : null);
+      for (const [fName, fMeta] of Object.entries(def.fields || {})) {
+        addFieldRow(fName, fMeta?.defaultValue ?? '');
+      }
+      for (const inpDef of def.inputs || []) {
+        if (inpDef.type === 'statement') {
+          block.inputList.push({
+            name: inpDef.name,
+            type: 3,
+            fieldRow: [],
+            connection: buildConn(block, 'statement', null, inpDef.name)
+          });
+        } else {
+          block.inputList.push({
+            name: inpDef.name,
+            type: 1,
+            fieldRow: [],
+            connection: buildConn(block, 'value', inpDef.type === 'boolean' ? ['Boolean'] : null, inpDef.name)
+          });
+        }
+      }
     }
 
     return block;
@@ -448,9 +388,10 @@ function createMockScratchEnvironment() {
 
   const flyoutFlag = createBlocklyBlock('event_whenflagclicked', 'flyout_flag', false);
   const flyoutForever = createBlocklyBlock('control_forever', 'flyout_forever', false);
+  const flyoutIf = createBlocklyBlock('control_if', 'flyout_if', false);
 
   const flyoutWorkspace = {
-    getTopBlocks: () => [flyoutFlag, flyoutForever, flyoutTurnLeft]
+    getTopBlocks: () => [flyoutFlag, flyoutForever, flyoutIf, flyoutTurnLeft]
   };
 
   const workspace = {
@@ -466,19 +407,13 @@ function createMockScratchEnvironment() {
     getFlyout: () => ({ getWorkspace: () => flyoutWorkspace })
   };
 
+  const registeredBlocks = {};
+  for (const op of Object.keys(VERIFIED_SCRATCH_BLOCKS)) {
+    registeredBlocks[op] = {};
+  }
+
   const ScratchBlocks = {
-    Blocks: {
-      event_whenflagclicked: {},
-      control_forever: {},
-      control_if: {},
-      motion_turnleft: {},
-      motion_turnright: {},
-      motion_movesteps: {},
-      motion_setrotationstyle: {},
-      motion_xposition: {},
-      sensing_mousedown: {},
-      math_number: {}
-    },
+    Blocks: registeredBlocks,
     Events: {
       setGroup() {},
       fireNow_() {}
@@ -1505,7 +1440,8 @@ async function run() {
       'discover_blocks',
       'inspect_workspace',
       'inspect_script',
-      'inspect_block'
+      'inspect_block',
+      'verify_script'
     ]);
 
     // Read-only tools succeed in Teacher Mode
@@ -1574,7 +1510,7 @@ async function run() {
         match: (url) => url.endsWith('/v1/chat/completions'),
         respond: (_url, opts) => {
           const payload = JSON.parse(opts.body);
-          assert.ok(Array.isArray(payload.tools) && payload.tools.length === 9);
+          assert.ok(Array.isArray(payload.tools) && payload.tools.length === 12);
           step += 1;
 
           if (step === 1) {
@@ -1674,6 +1610,1324 @@ async function run() {
     assert.equal(vmBlocks[foreverId].inputs.SUBSTACK.block, turnId);
     const degShadowId = vmBlocks[turnId].inputs.DEGREES.shadow;
     assert.equal(vmBlocks[degShadowId].fields.NUM.value, '45');
+  });
+
+  // ===========================================================================
+  // Nested Block Reliability, Structural Verification, Repair & Privacy Tests
+  // ===========================================================================
+
+  function createWorkspaceStack({ useBlockly = true } = {}) {
+    const env = createMockScratchEnvironment();
+    const storage = new StorageService(createMemoryStorage());
+    const events = new EventBus();
+    const settings = new SettingsManager({ storage, events });
+    const knowledge = new ScratchKnowledge({
+      getBlockly: useBlockly ? () => env.ScratchBlocks : () => null,
+      getVm: () => env.vm
+    });
+    const workspace = new WorkspaceController({ knowledge, settings, getVm: () => env.vm });
+    const verifier = new ScriptVerifier({ knowledge, workspace });
+    const repairer = new ScriptRepairer({ knowledge, workspace, verifier, settings });
+    const planner = new ScriptPlanner({ knowledge, workspace, verifier, repairer, settings });
+    const registry = new WorkspaceToolRegistry({
+      knowledge,
+      workspace,
+      settings,
+      verifier,
+      repairer,
+      planner
+    });
+    return { env, storage, events, settings, knowledge, workspace, verifier, repairer, planner, registry };
+  }
+
+  // Test A: Basic nested conditional (Blockly & VM)
+  await test('Test A: nested conditional places change x (-10) inside if.SUBSTACK (Blockly & VM)', async () => {
+    const plan = {
+      script: [
+        { opcode: 'event_whenflagclicked' },
+        {
+          opcode: 'control_forever',
+          statements: {
+            SUBSTACK: [
+              {
+                opcode: 'control_if',
+                inputs: {
+                  CONDITION: { opcode: 'sensing_keypressed', inputs: { KEY_OPTION: 'left arrow' } }
+                },
+                statements: {
+                  SUBSTACK: [{ opcode: 'motion_changexby', inputs: { DX: -10 } }]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    };
+
+    for (const useBlockly of [true, false]) {
+      const { workspace, registry, env } = createWorkspaceStack({ useBlockly });
+      const res = await registry.executeTool('build_script', plan);
+      assert.equal(res.ok, true);
+      assert.equal(res.verified, true);
+      assert.equal(res.status, 'created_and_verified');
+      assert.equal(res.backend, useBlockly ? 'blockly' : 'vm');
+
+      const inspected = await workspace.inspectScript({ rootBlockId: res.rootBlockId });
+      assert.equal(inspected.ok, true);
+      const foreverNode = inspected.tree.next;
+      assert.equal(foreverNode.opcode, 'control_forever');
+      const ifNode = foreverNode.inputs.SUBSTACK.block;
+      assert.equal(ifNode.opcode, 'control_if');
+      assert.equal(ifNode.inputs.CONDITION.block.opcode, 'sensing_keypressed');
+      assert.equal(ifNode.inputs.CONDITION.block.inputs.KEY_OPTION.shadow.fields.KEY_OPTION, 'left arrow');
+      assert.equal(ifNode.inputs.SUBSTACK.block.opcode, 'motion_changexby');
+      assert.equal(ifNode.inputs.SUBSTACK.block.inputs.DX.shadow.fields.NUM, '-10');
+      assert.equal(ifNode.next, null, 'change x must NOT be attached to if.next');
+
+      const vmBlocks = env.sprite1.blocks._blocks;
+      assert.equal(vmBlocks[ifNode.id].next, null);
+      assert.equal(vmBlocks[ifNode.id].inputs.SUBSTACK.block, ifNode.inputs.SUBSTACK.block.id);
+    }
+  });
+
+  // Test B: Two independent conditionals inside forever
+  await test('Test B: two independent conditionals inside forever own separate SUBSTACKs', async () => {
+    const { registry, workspace } = createWorkspaceStack({ useBlockly: true });
+    const res = await registry.executeTool('build_script', {
+      script: [
+        { opcode: 'event_whenflagclicked' },
+        {
+          opcode: 'control_forever',
+          statements: {
+            SUBSTACK: [
+              {
+                opcode: 'control_if',
+                inputs: {
+                  CONDITION: { opcode: 'sensing_keypressed', inputs: { KEY_OPTION: 'left arrow' } }
+                },
+                statements: {
+                  SUBSTACK: [{ opcode: 'motion_changexby', inputs: { DX: -10 } }]
+                }
+              },
+              {
+                opcode: 'control_if',
+                inputs: {
+                  CONDITION: { opcode: 'sensing_keypressed', inputs: { KEY_OPTION: 'right arrow' } }
+                },
+                statements: {
+                  SUBSTACK: [{ opcode: 'motion_changexby', inputs: { DX: 10 } }]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.verified, true);
+    const inspected = await workspace.inspectScript({ rootBlockId: res.rootBlockId });
+    const if1 = inspected.tree.next.inputs.SUBSTACK.block;
+    const if2 = if1.next;
+    assert.equal(if1.opcode, 'control_if');
+    assert.equal(if2.opcode, 'control_if');
+    assert.equal(if1.inputs.CONDITION.block.inputs.KEY_OPTION.shadow.fields.KEY_OPTION, 'left arrow');
+    assert.equal(if1.inputs.SUBSTACK.block.inputs.DX.shadow.fields.NUM, '-10');
+    assert.equal(if2.inputs.CONDITION.block.inputs.KEY_OPTION.shadow.fields.KEY_OPTION, 'right arrow');
+    assert.equal(if2.inputs.SUBSTACK.block.inputs.DX.shadow.fields.NUM, '10');
+    assert.equal(if2.next, null);
+  });
+
+  // Test C: Nested loops and conditionals
+  await test('Test C: nested loop containing conditional with another nested conditional inside it', async () => {
+    const { registry, workspace } = createWorkspaceStack({ useBlockly: true });
+    const res = await registry.executeTool('build_script', {
+      script: [
+        { opcode: 'event_whenflagclicked' },
+        {
+          opcode: 'control_repeat',
+          inputs: { TIMES: 10 },
+          statements: {
+            SUBSTACK: [
+              {
+                opcode: 'control_if',
+                inputs: { CONDITION: { opcode: 'sensing_mousedown' } },
+                statements: {
+                  SUBSTACK: [
+                    {
+                      opcode: 'control_if',
+                      inputs: {
+                        CONDITION: { opcode: 'sensing_keypressed', inputs: { KEY_OPTION: 'space' } }
+                      },
+                      statements: {
+                        SUBSTACK: [{ opcode: 'motion_movesteps', inputs: { STEPS: 5 } }]
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        { opcode: 'looks_hide' }
+      ]
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.verified, true);
+    const inspected = await workspace.inspectScript({ rootBlockId: res.rootBlockId });
+    const repeatNode = inspected.tree.next;
+    assert.equal(repeatNode.opcode, 'control_repeat');
+    assert.equal(repeatNode.next.opcode, 'looks_hide');
+    const outerIf = repeatNode.inputs.SUBSTACK.block;
+    const innerIf = outerIf.inputs.SUBSTACK.block;
+    const moveNode = innerIf.inputs.SUBSTACK.block;
+    assert.equal(outerIf.opcode, 'control_if');
+    assert.equal(innerIf.opcode, 'control_if');
+    assert.equal(moveNode.opcode, 'motion_movesteps');
+    assert.equal(moveNode.inputs.STEPS.shadow.fields.NUM, '5');
+  });
+
+  // Test D: Boolean and nested numeric reporter inputs
+  await test('Test D: connects Boolean reporter and nested numeric reporter inputs and rejects mismatched types', async () => {
+    const { registry, workspace } = createWorkspaceStack({ useBlockly: true });
+    const res = await registry.executeTool('build_script', {
+      script: [
+        { opcode: 'event_whenflagclicked' },
+        {
+          opcode: 'control_if_else',
+          inputs: {
+            CONDITION: { opcode: 'sensing_mousedown' }
+          },
+          statements: {
+            SUBSTACK: [
+              {
+                opcode: 'motion_changexby',
+                inputs: {
+                  DX: {
+                    opcode: 'operator_add',
+                    inputs: {
+                      NUM1: { opcode: 'motion_xposition' },
+                      NUM2: 5
+                    }
+                  }
+                }
+              }
+            ],
+            SUBSTACK2: [{ opcode: 'motion_ifonedgebounce' }]
+          }
+        }
+      ]
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.verified, true);
+    const inspected = await workspace.inspectScript({ rootBlockId: res.rootBlockId });
+    const ifElse = inspected.tree.next;
+    assert.equal(ifElse.opcode, 'control_if_else');
+    assert.equal(ifElse.inputs.CONDITION.block.opcode, 'sensing_mousedown');
+    const changeX = ifElse.inputs.SUBSTACK.block;
+    assert.equal(changeX.inputs.DX.block.opcode, 'operator_add');
+    assert.equal(changeX.inputs.DX.block.inputs.NUM1.block.opcode, 'motion_xposition');
+    assert.equal(changeX.inputs.DX.block.inputs.NUM2.shadow.fields.NUM, '5');
+    assert.equal(ifElse.inputs.SUBSTACK2.block.opcode, 'motion_ifonedgebounce');
+
+    // Type mismatch: numeric reporter cannot go into CONDITION
+    const badRes = await registry.executeTool('build_script', {
+      script: [
+        {
+          opcode: 'control_if',
+          inputs: { CONDITION: { opcode: 'motion_xposition' } }
+        }
+      ]
+    });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.status, 'invalid_plan');
+    assert.match(badRes.error, /Boolean/i);
+  });
+
+  // Test E: Deliberately incorrect connection (next vs SUBSTACK)
+  await test('Test E: rejects conflicting next+inputName and catches wrong-slot placement during verification', async () => {
+    const { workspace, verifier } = createWorkspaceStack({ useBlockly: true });
+
+    const flag = await workspace.createBlock({ opcode: 'event_whenflagclicked' });
+    const ifBlk = await workspace.createBlock({
+      opcode: 'control_if',
+      parentBlockId: flag.blockId,
+      connectionType: 'next'
+    });
+
+    // Reject conflicting parameters: connectionType: 'next' + inputName: 'SUBSTACK'
+    const badCreate = await workspace.createBlock({
+      opcode: 'motion_changexby',
+      inputs: { DX: -10 },
+      parentBlockId: ifBlk.blockId,
+      connectionType: 'next',
+      inputName: 'SUBSTACK'
+    });
+    assert.equal(badCreate.ok, false);
+    assert.match(badCreate.error, /Conflicting connection parameters/i);
+
+    // Omitting connectionType while specifying inputName='SUBSTACK' infers 'statement' safely
+    const inferredCreate = await workspace.createBlock({
+      opcode: 'motion_changexby',
+      inputs: { DX: -10 },
+      parentBlockId: ifBlk.blockId,
+      inputName: 'SUBSTACK'
+    });
+    assert.equal(inferredCreate.ok, true);
+    const parentAfterInfer = await workspace.inspectBlock({ blockId: ifBlk.blockId });
+    assert.equal(parentAfterInfer.block.inputs.SUBSTACK.blockId, inferredCreate.blockId);
+
+    // Deliberately move change x onto if.next instead of if.SUBSTACK -> verifier MUST catch wrong_slot
+    await workspace.connectBlocks({
+      parentBlockId: ifBlk.blockId,
+      childBlockId: inferredCreate.blockId,
+      connectionType: 'next'
+    });
+
+    const ver = await verifier.verifyScript({
+      rootBlockId: flag.blockId,
+      plan: {
+        script: [
+          { opcode: 'event_whenflagclicked' },
+          {
+            opcode: 'control_if',
+            statements: {
+              SUBSTACK: [{ opcode: 'motion_changexby', inputs: { DX: -10 } }]
+            }
+          }
+        ]
+      }
+    });
+    assert.equal(ver.verified, false);
+    assert.ok(ver.mismatches.some((m) => m.type === 'wrong_slot' && m.expectedSlot === 'SUBSTACK'));
+  });
+
+  // Test F: Workspace-grounded reporting when plan differs from workspace
+  await test('Test F: assistant reports actual workspace structure when verification fails instead of trusting false LLM summary', async () => {
+    const { events, settings, workspace, registry: toolRegistry } = createWorkspaceStack({ useBlockly: true });
+    settings.setApiKey('sk-ground', 'openai');
+    settings.setSelectedModel('gpt-4o', 'openai');
+
+    // Construct the classic broken script in workspace (change x on if.next instead of if.SUBSTACK)
+    const flag = await workspace.createBlock({ opcode: 'event_whenflagclicked' });
+    const ifBlk = await workspace.createBlock({
+      opcode: 'control_if',
+      parentBlockId: flag.blockId,
+      connectionType: 'next'
+    });
+    await workspace.createBlock({
+      opcode: 'motion_changexby',
+      inputs: { DX: -10 },
+      parentBlockId: ifBlk.blockId,
+      connectionType: 'next'
+    });
+
+    let turn = 0;
+    const mock = createMockFetch([
+      {
+        match: (url) => url.endsWith('/v1/chat/completions'),
+        respond: () => {
+          turn += 1;
+          if (turn === 1) {
+            const verifyArgs = JSON.stringify({
+              rootBlockId: flag.blockId,
+              script: [
+                { opcode: 'event_whenflagclicked' },
+                {
+                  opcode: 'control_if',
+                  statements: {
+                    SUBSTACK: [{ opcode: 'motion_changexby', inputs: { DX: -10 } }]
+                  }
+                }
+              ]
+            });
+            return {
+              stream: createSSEStream([
+                `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"v1","function":{"name":"verify_script","arguments":${JSON.stringify(verifyArgs)}}}]}}]}\n\n`,
+                'data: [DONE]\n\n'
+              ])
+            };
+          }
+          // Simulate an LLM erroneously claiming the script succeeded!
+          return {
+            stream: createSSEStream([
+              'data: {"choices":[{"delta":{"content":"All done! The change x block is inside the if statement."},"finish_reason":"stop"}]}\n\n',
+              'data: [DONE]\n\n'
+            ])
+          };
+        }
+      }
+    ]);
+
+    const registry = new ProviderRegistry([new OpenAIProvider({ fetchFn: mock.fn })]);
+    const engine = new AssistantEngine({ settings, providers: registry, events, toolRegistry });
+
+    const reply = await engine.sendMessage('Check if change x is inside the if block.');
+    assert.equal(reply.meta.workspaceReport.status, 'verification_failed');
+    assert.equal(reply.meta.workspaceReport.verified, false);
+    assert.match(reply.content, /Workspace status \(verification_failed\)/i);
+    assert.match(reply.content, /\[SUBSTACK\]: \(empty\)/);
+  });
+
+  // Test G: Safe repair without duplicating blocks and while preserving unrelated scripts
+  await test('Test G: repair restores broken nested hierarchy without duplicates and preserves unrelated scripts', async () => {
+    for (const useBlockly of [true, false]) {
+      const { workspace, registry } = createWorkspaceStack({ useBlockly });
+
+      // Seed unrelated script that must remain untouched
+      const unrelated = await workspace.createBlock({
+        opcode: 'motion_setrotationstyle',
+        fields: { STYLE: "don't rotate" }
+      });
+
+      // Build the buggy script from the issue report + detached Boolean reporter
+      const flag = await workspace.createBlock({ opcode: 'event_whenflagclicked' });
+      const forever = await workspace.createBlock({
+        opcode: 'control_forever',
+        parentBlockId: flag.blockId,
+        connectionType: 'next'
+      });
+      const ifBlk = await workspace.createBlock({
+        opcode: 'control_if',
+        parentBlockId: forever.blockId,
+        connectionType: 'statement',
+        inputName: 'SUBSTACK'
+      });
+      const changeX = await workspace.createBlock({
+        opcode: 'motion_changexby',
+        inputs: { DX: -10 },
+        parentBlockId: ifBlk.blockId,
+        connectionType: 'next' // BUG: placed on if.next instead of if.SUBSTACK!
+      });
+      const detachedKey = await workspace.createBlock({
+        opcode: 'sensing_keypressed',
+        inputs: { KEY_OPTION: 'left arrow' }
+      });
+
+      const snapBefore = await workspace.getWorkspaceSnapshot();
+      assert.equal(snapBefore.blockCount, 6);
+
+      const repairRes = await registry.executeTool('repair_script', {
+        rootBlockId: flag.blockId,
+        script: [
+          { opcode: 'event_whenflagclicked' },
+          {
+            opcode: 'control_forever',
+            statements: {
+              SUBSTACK: [
+                {
+                  opcode: 'control_if',
+                  inputs: {
+                    CONDITION: { opcode: 'sensing_keypressed', inputs: { KEY_OPTION: 'left arrow' } }
+                  },
+                  statements: {
+                    SUBSTACK: [{ opcode: 'motion_changexby', inputs: { DX: -10 } }]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      });
+
+      assert.equal(repairRes.ok, true);
+      assert.equal(repairRes.repaired, true);
+      assert.equal(repairRes.verified, true);
+      assert.equal(repairRes.status, 'repaired_and_verified');
+
+      const snapAfter = await workspace.getWorkspaceSnapshot();
+      // Zero duplicate blocks created! Same 6 non-shadow blocks exist
+      assert.equal(snapAfter.blockCount, 6);
+      // Same exact block IDs were moved cleanly into place
+      assert.equal(snapAfter.blocksById[changeX.blockId].parentId, ifBlk.blockId);
+      assert.equal(snapAfter.blocksById[changeX.blockId].parentSlot, 'SUBSTACK');
+      assert.equal(snapAfter.blocksById[detachedKey.blockId].parentId, ifBlk.blockId);
+      assert.equal(snapAfter.blocksById[detachedKey.blockId].parentSlot, 'CONDITION');
+      assert.equal(snapAfter.blocksById[ifBlk.blockId].nextId, null);
+      // Unrelated script remained intact
+      assert.equal(snapAfter.blocksById[unrelated.blockId].fields.STYLE, "don't rotate");
+    }
+  });
+
+  // Test H: Teacher Mode strictly blocks build_script and repair_script while allowing inspect/verify
+  await test('Test H: Teacher Mode allows inspect/verify tools while strictly blocking build_script and repair_script', async () => {
+    const { settings, workspace, planner, repairer, registry } = createWorkspaceStack({ useBlockly: true });
+
+    const flag = await workspace.createBlock({ opcode: 'event_whenflagclicked' });
+    const ifBlk = await workspace.createBlock({
+      opcode: 'control_if',
+      parentBlockId: flag.blockId,
+      connectionType: 'next'
+    });
+    await workspace.createBlock({
+      opcode: 'motion_changexby',
+      inputs: { DX: -10 },
+      parentBlockId: ifBlk.blockId,
+      connectionType: 'next'
+    });
+
+    settings.setTeacherMode(true);
+
+    const expectedPlan = {
+      rootBlockId: flag.blockId,
+      script: [
+        { opcode: 'event_whenflagclicked' },
+        {
+          opcode: 'control_if',
+          statements: { SUBSTACK: [{ opcode: 'motion_changexby', inputs: { DX: -10 } }] }
+        }
+      ]
+    };
+
+    // Inspection and read-only structural verification work in Teacher Mode
+    const readInspect = await registry.executeTool('inspect_script', { rootBlockId: flag.blockId });
+    assert.equal(readInspect.ok, true);
+    const readVerify = await registry.executeTool('verify_script', expectedPlan);
+    assert.equal(readVerify.verified, false);
+    assert.ok(readVerify.mismatches.some((m) => m.type === 'wrong_slot'));
+
+    // Repair and build_script are blocked across registry, planner, and repairer
+    const blockedBuild = await registry.executeTool('build_script', expectedPlan);
+    assert.equal(blockedBuild.ok, false);
+    assert.equal(blockedBuild.blockedByTeacherMode, true);
+
+    const blockedRepair = await registry.executeTool('repair_script', expectedPlan);
+    assert.equal(blockedRepair.ok, false);
+    assert.equal(blockedRepair.blockedByTeacherMode, true);
+
+    const directPlan = await planner.executePlan(expectedPlan);
+    assert.equal(directPlan.blockedByTeacherMode, true);
+
+    const directRepair = await repairer.repairScript(expectedPlan);
+    assert.equal(directRepair.blockedByTeacherMode, true);
+
+    // Confirm workspace was NOT altered
+    const afterSnap = await workspace.inspectBlock({ blockId: ifBlk.blockId });
+    assert.equal(afterSnap.block.inputs.SUBSTACK.blockId, null);
+  });
+
+  // Test I: Public-release privacy & generic defaults audit
+  await test('Test I: source, system prompts, metadata, and production bundle contain zero personal/developer identity info', () => {
+    const scanFiles = [];
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'build') continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (!entry.name.endsWith('package-lock.json')) scanFiles.push(full);
+      }
+    };
+    walk(ROOT_DIR);
+
+    const forbiddenPatterns = [
+      /@gmail\.com/i,
+      /@outlook\.com/i,
+      /@yahoo\.com/i,
+      /@proton\.me/i,
+      new RegExp('C:\\\\' + '\\\\Users\\\\' + '\\\\', 'i'),
+      new RegExp('/Use' + 'rs/', 'i')
+    ];
+
+    for (const file of scanFiles) {
+      const content = fs.readFileSync(file, 'utf8');
+      for (const pat of forbiddenPatterns) {
+        assert.equal(
+          pat.test(content),
+          false,
+          `Privacy audit failed: matched ${pat} in ${path.relative(ROOT_DIR, file)}`
+        );
+      }
+    }
+
+    const storage = new StorageService(createMemoryStorage());
+    const settings = new SettingsManager({ storage, events: new EventBus() });
+    const prompt = buildSystemPrompt({ settings });
+    for (const pat of [...forbiddenPatterns, /created by/i, /made by/i]) {
+      assert.equal(pat.test(prompt), false, `System prompt matched forbidden identity pattern: ${pat}`);
+    }
+
+    const prodText = fs.readFileSync(PROD_BUNDLE, 'utf8');
+    for (const pat of forbiddenPatterns) {
+      assert.equal(pat.test(prodText), false, `Production bundle matched forbidden pattern: ${pat}`);
+    }
+  });
+
+  // ===========================================================================
+  // Native Scratchblocks Visual Rendering & Performance Tests (SB-A through SB-L)
+  // ===========================================================================
+
+  function createMockDomEnvironment() {
+    function makeClassList(el, attrs) {
+      const set = new Set();
+      const syncFromString = (str) => {
+        set.clear();
+        for (const cls of String(str || '').split(/\s+/).filter(Boolean)) set.add(cls);
+      };
+      const flush = () => {
+        el._className = [...set].join(' ');
+        if (el._className) attrs.set('class', el._className);
+        else attrs.delete('class');
+      };
+      return {
+        _syncFromString: syncFromString,
+        add: (...names) => {
+          for (const n of names) if (n) set.add(n);
+          flush();
+        },
+        remove: (...names) => {
+          for (const n of names) set.delete(n);
+          flush();
+        },
+        contains: (n) => set.has(n),
+        toggle: (n, force) => {
+          const shouldAdd = force === undefined ? !set.has(n) : Boolean(force);
+          if (shouldAdd) set.add(n);
+          else set.delete(n);
+          flush();
+          return shouldAdd;
+        }
+      };
+    }
+
+    const doc = {
+      head: null,
+      createTextNode(val) {
+        return {
+          nodeType: 3,
+          nodeName: '#text',
+          textContent: String(val ?? ''),
+          parentNode: null,
+          childNodes: [],
+          children: [],
+          cloneNode() {
+            return doc.createTextNode(this.textContent);
+          },
+          remove() {
+            if (!this.parentNode) return;
+            const idx = this.parentNode.childNodes.indexOf(this);
+            if (idx !== -1) this.parentNode.childNodes.splice(idx, 1);
+            this.parentNode = null;
+          }
+        };
+      },
+      createCDATASection(val) {
+        return doc.createTextNode(val);
+      },
+      createElement(tag) {
+        return doc.createElementNS('http://www.w3.org/1999/xhtml', tag);
+      },
+      createElementNS(ns, tag) {
+        const attrs = new Map();
+        const listeners = new Map();
+        const el = {
+          nodeType: 1,
+          namespaceURI: ns,
+          tagName: String(tag),
+          nodeName: String(tag),
+          ownerDocument: doc,
+          parentNode: null,
+          childNodes: [],
+          style: {},
+          dataset: {},
+          _className: '',
+          _textContent: '',
+          value: '',
+          checked: false,
+          disabled: false,
+          clientWidth: 392,
+          clientHeight: 500,
+          scrollHeight: 500,
+          scrollTop: 0,
+          focus() {},
+          get children() {
+            return el.childNodes.filter((c) => c.nodeType === 1);
+          },
+          get className() {
+            return el._className;
+          },
+          set className(v) {
+            el._className = String(v || '');
+            el.classList._syncFromString(el._className);
+            attrs.set('class', el._className);
+          },
+          get textContent() {
+            if (el.childNodes.length === 0) return el._textContent;
+            return el.childNodes.map((c) => c.textContent || '').join('');
+          },
+          set textContent(v) {
+            el._textContent = String(v ?? '');
+            el.childNodes = [];
+          },
+          get attributes() {
+            const list = [...attrs.entries()].map(([name, value]) => ({ name, value }));
+            list.item = (idx) => list[idx];
+            return list;
+          },
+          setAttribute(name, val) {
+            const key = String(name);
+            const strVal = String(val);
+            attrs.set(key, strVal);
+            if (key === 'class') {
+              el._className = strVal;
+              el.classList._syncFromString(strVal);
+            }
+          },
+          setAttributeNS(_ns, name, val) {
+            el.setAttribute(name, val);
+          },
+          getAttribute(name) {
+            const key = String(name);
+            return attrs.has(key) ? attrs.get(key) : null;
+          },
+          removeAttribute(name) {
+            attrs.delete(String(name));
+          },
+          appendChild(child) {
+            if (!child) return child;
+            if (child.nodeType === 11) {
+              for (const sub of [...child.childNodes]) el.appendChild(sub);
+              child.childNodes = [];
+              return child;
+            }
+            if (child.parentNode && child.parentNode !== el) {
+              child.remove?.();
+            }
+            child.parentNode = el;
+            el.childNodes.push(child);
+            return child;
+          },
+          replaceChild(nextNode, oldNode) {
+            const idx = el.childNodes.indexOf(oldNode);
+            if (idx === -1) return el.appendChild(nextNode);
+            oldNode.parentNode = null;
+            if (nextNode.parentNode) nextNode.remove?.();
+            nextNode.parentNode = el;
+            el.childNodes[idx] = nextNode;
+            return oldNode;
+          },
+          replaceChildren(...nodes) {
+            for (const c of el.childNodes) c.parentNode = null;
+            el.childNodes = [];
+            for (const n of nodes) el.appendChild(n);
+          },
+          remove() {
+            if (!el.parentNode) return;
+            const idx = el.parentNode.childNodes.indexOf(el);
+            if (idx !== -1) el.parentNode.childNodes.splice(idx, 1);
+            el.parentNode = null;
+          },
+          querySelector(sel) {
+            return el.querySelectorAll(sel)[0] || null;
+          },
+          querySelectorAll(sel) {
+            const matches = [];
+            const walk = (node) => {
+              for (const child of node.children || []) {
+                if (sel === 'style[data-turboai-sb="1"]') {
+                  if (child.tagName.toLowerCase() === 'style' && child.getAttribute('data-turboai-sb') === '1') {
+                    matches.push(child);
+                  }
+                } else if (sel.startsWith('.')) {
+                  if (child.classList.contains(sel.slice(1))) matches.push(child);
+                } else if (child.tagName.toLowerCase() === sel.toLowerCase()) {
+                  matches.push(child);
+                }
+                walk(child);
+              }
+            };
+            walk(el);
+            return matches;
+          },
+          cloneNode(deep = false) {
+            const copy = doc.createElementNS(el.namespaceURI, el.tagName);
+            for (const [k, v] of attrs.entries()) copy.setAttribute(k, v);
+            copy._textContent = el._textContent;
+            if (deep) {
+              for (const child of el.childNodes) copy.appendChild(child.cloneNode(true));
+            }
+            return copy;
+          },
+          addEventListener(type, fn) {
+            if (!listeners.has(type)) listeners.set(type, []);
+            listeners.get(type).push(fn);
+          },
+          removeEventListener(type, fn) {
+            const arr = listeners.get(type) || [];
+            listeners.set(type, arr.filter((f) => f !== fn));
+          },
+          dispatchEvent(ev) {
+            for (const fn of listeners.get(ev.type) || []) fn(ev);
+          },
+          getContext(kind) {
+            if (kind === '2d') {
+              return {
+                font: '',
+                measureText: (txt) => ({ width: String(txt || '').length * 7.2 })
+              };
+            }
+            return null;
+          }
+        };
+        el.classList = makeClassList(el, attrs);
+        return el;
+      },
+      createDocumentFragment() {
+        return {
+          nodeType: 11,
+          childNodes: [],
+          appendChild(child) {
+            if (child) this.childNodes.push(child);
+            return child;
+          }
+        };
+      }
+    };
+
+    doc.head = doc.createElement('head');
+    const mockWindow = {
+      document: doc,
+      DOMParser: class {
+        parseFromString() {
+          return doc;
+        }
+      },
+      XMLSerializer: class {
+        serializeToString(node) {
+          return `<${node.tagName} />`;
+        }
+      }
+    };
+
+    const serializeSvgText = (node) => {
+      if (!node) return '';
+      if (node.nodeType === 3) return node.textContent || '';
+      const cls = node.getAttribute?.('class') || '';
+      const text = node._textContent || '';
+      const childStr = (node.childNodes || []).map(serializeSvgText).join(' ');
+      return `${node.tagName}[${cls}]:${text} ${childStr}`;
+    };
+
+    return { doc, mockWindow, serializeSvgText };
+  }
+
+  function withMockDocument(doc, fn) {
+    const prevDoc = globalThis.document;
+    globalThis.document = doc;
+    return Promise.resolve()
+      .then(fn)
+      .finally(() => {
+        if (prevDoc === undefined) delete globalThis.document;
+        else globalThis.document = prevDoc;
+      });
+  }
+
+  // Test SB-A: Basic Scratchblocks rendering with official scratchblocks API & Shadow DOM styles
+  await test('Test SB-A: renders basic Scratchblocks snippet into sanitized SVG card with Shadow DOM styles', async () => {
+    const { doc, mockWindow, serializeSvgText } = createMockDomEnvironment();
+    const realEngine = initScratchblocks(mockWindow);
+    const renderer = new ScratchblocksRenderer({ engine: realEngine });
+    const shadowRoot = doc.createElement('shadow-root');
+
+    await withMockDocument(doc, async () => {
+      const card = renderer.createBlockElement('when green flag clicked\nmove (10) steps', {
+        shadowRoot,
+        containerWidth: 360
+      });
+
+      assert.equal(card.ok, true);
+      assert.equal(card.fallback, false);
+      assert.equal(card.scriptCount, 1);
+      assert.equal(card.blockCount, 2);
+
+      // Verify Shadow DOM style injected once and idempotent
+      assert.equal(shadowRoot.querySelectorAll('style[data-turboai-sb="1"]').length, 1);
+      renderer.ensureShadowStyles(shadowRoot);
+      assert.equal(shadowRoot.querySelectorAll('style[data-turboai-sb="1"]').length, 1);
+
+      const svg = card.element.querySelector('svg');
+      assert.ok(svg, 'Card must contain a rendered SVG');
+      assert.ok(svg.classList.contains('scratchblocks-style-scratch3'));
+      const dumped = serializeSvgText(svg);
+      assert.match(dumped, /sb3-events/);
+      assert.match(dumped, /sb3-motion/);
+      assert.ok(card.element.querySelector('.ta-sb-example-badge'), 'Must display Visual Example badge');
+
+      // Sanitizer strips dangerous nodes/handlers without stripping safe Scratch SVG
+      const badScript = doc.createElementNS('http://www.w3.org/2000/svg', 'script');
+      badScript.textContent = 'alert(1)';
+      svg.appendChild(badScript);
+      svg.setAttribute('onload', 'alert(2)');
+      sanitizeScratchblocksSvg(svg);
+      assert.equal(svg.querySelector('script'), null);
+      assert.equal(svg.getAttribute('onload'), null);
+    });
+  });
+
+  // Test SB-B: Nested loops and conditionals
+  await test('Test SB-B: renders nested forever + if conditionals visually', () => {
+    const { doc, mockWindow, serializeSvgText } = createMockDomEnvironment();
+    const renderer = new ScratchblocksRenderer({ engine: initScratchblocks(mockWindow) });
+
+    const code = [
+      'when green flag clicked',
+      'forever',
+      '  if <key [right arrow v] pressed?> then',
+      '    change x by (10)',
+      '  end',
+      '  if <key [left arrow v] pressed?> then',
+      '    change x by (-10)',
+      '  end',
+      'end'
+    ].join('\n');
+
+    const res = renderer.render(code);
+    assert.equal(res.ok, true);
+    assert.equal(res.scriptCount, 1);
+    assert.ok(res.blockCount >= 7);
+    const dumped = serializeSvgText(res.svg);
+    assert.match(dumped, /sb3-control/);
+    assert.match(dumped, /sb3-sensing/);
+    assert.match(dumped, /sb3-motion/);
+  });
+
+  // Test SB-C: Boolean reporters, numeric inputs, dropdowns, and comments
+  await test('Test SB-C: supports boolean reporters, numeric inputs, dropdowns, and comments', () => {
+    const { doc, mockWindow, serializeSvgText } = createMockDomEnvironment();
+    const renderer = new ScratchblocksRenderer({ engine: initScratchblocks(mockWindow) });
+
+    const code = [
+      'when [space v] key pressed // launch jump',
+      'if <<mouse down?> and <(y position) < (120)>> then',
+      '  change y by (15)',
+      'end'
+    ].join('\n');
+
+    const res = renderer.render(code);
+    assert.equal(res.ok, true);
+    const dumped = serializeSvgText(res.svg);
+    assert.match(dumped, /sb3-comment/);
+    assert.match(dumped, /sb3-operators/);
+    assert.match(dumped, /sb3-literal-dropdown/);
+    assert.match(dumped, /sb3-literal-number/);
+  });
+
+  // Test SB-D: Multiple scripts in one response (inside one block and across blocks)
+  await test('Test SB-D: renders multiple independent scripts inside one block and across one message', async () => {
+    const { doc, mockWindow } = createMockDomEnvironment();
+    const renderer = new ScratchblocksRenderer({ engine: initScratchblocks(mockWindow) });
+
+    const multiInOne = renderer.render('when green flag clicked\nshow\n\nwhen [space v] key pressed\nhide');
+    assert.equal(multiInOne.ok, true);
+    assert.equal(multiInOne.scriptCount, 2);
+
+    await withMockDocument(doc, () => {
+      const md = [
+        'Script 1:',
+        '```scratchblocks',
+        'when green flag clicked',
+        'show',
+        '```',
+        'Script 2:',
+        '```scratch',
+        'when [space v] key pressed',
+        'hide',
+        '```'
+      ].join('\n');
+
+      const rendered = renderMarkdown(md, { scratchblocksRenderer: renderer });
+      const cards = rendered.querySelectorAll('.ta-sb-card');
+      const svgs = rendered.querySelectorAll('svg');
+      assert.equal(cards.length, 2);
+      assert.equal(svgs.length, 2);
+    });
+  });
+
+  // Test SB-E: Invalid or unsupported syntax fallback
+  await test('Test SB-E: invalid or unrecognized syntax falls back cleanly to readable text', async () => {
+    const { doc, mockWindow } = createMockDomEnvironment();
+    const renderer = new ScratchblocksRenderer({ engine: initScratchblocks(mockWindow) });
+
+    const badEmpty = renderer.render('   \n  ');
+    assert.equal(badEmpty.ok, false);
+    assert.match(badEmpty.fallbackReason, /Empty/i);
+
+    const badJs = renderer.render('const total = items.reduce((a, b) => a + b, 0);\nreturn total;');
+    assert.equal(badJs.ok, false);
+    assert.equal(badJs.svg, null);
+    assert.match(badJs.fallbackReason, /Unrecognized/i);
+
+    await withMockDocument(doc, () => {
+      const card = renderer.createBlockElement('const total = 42;', { containerWidth: 340 });
+      assert.equal(card.ok, false);
+      assert.equal(card.fallback, true);
+      assert.equal(card.element.querySelector('svg'), null);
+      assert.match(card.element.querySelector('code').textContent, /const total = 42;/);
+    });
+
+    // Parser throw resilience
+    const throwingRenderer = new ScratchblocksRenderer({
+      engine: {
+        parse() {
+          throw new Error('Simulated parser boom');
+        },
+        newView() {}
+      }
+    });
+    const threw = throwingRenderer.render('when green flag clicked');
+    assert.equal(threw.ok, false);
+    assert.match(threw.fallbackReason, /Simulated parser boom/);
+  });
+
+  // Test SB-F: Ordinary Markdown and ordinary code blocks remain unaffected
+  await test('Test SB-F: ordinary Markdown and non-Scratch code blocks preserve Copy buttons and are not parsed as blocks', async () => {
+    const { doc, mockWindow } = createMockDomEnvironment();
+    const renderer = new ScratchblocksRenderer({ engine: initScratchblocks(mockWindow) });
+    assert.equal(isScratchblocksLanguage('javascript'), false);
+    assert.equal(isScratchblocksLanguage('text'), false);
+    assert.equal(isScratchblocksLanguage('scratchblocks'), true);
+
+    await withMockDocument(doc, () => {
+      const md = [
+        '# Movement Guide',
+        '',
+        'Use **delta time** with `Math.max` and [Docs](https://turbowarp.org).',
+        '',
+        '```javascript',
+        'const speed = 10;',
+        '```',
+        '',
+        '```text',
+        'event_whenflagclicked',
+        '```'
+      ].join('\n');
+
+      const rendered = renderMarkdown(md, { scratchblocksRenderer: renderer });
+      assert.equal(renderer.getStats().parseCount, 0, 'Ordinary code blocks must never trigger scratchblocks.parse');
+      assert.equal(rendered.querySelectorAll('.ta-code-block').length, 2);
+      assert.equal(rendered.querySelectorAll('.ta-code-copy').length, 2);
+      assert.equal(rendered.querySelectorAll('.ta-sb-card').length, 0);
+      assert.equal(rendered.querySelectorAll('h1').length, 1);
+      assert.equal(rendered.querySelectorAll('strong').length, 1);
+      assert.equal(rendered.querySelectorAll('a').length, 1);
+    });
+  });
+
+  // Test SB-G: Streaming updates do not trigger excessive repeated rendering
+  await test('Test SB-G: incremental streaming defers open Scratchblocks and avoids re-rendering completed SVGs', async () => {
+    const { doc, mockWindow } = createMockDomEnvironment();
+    const renderer = new ScratchblocksRenderer({ engine: initScratchblocks(mockWindow) });
+    const storage = new StorageService(createMemoryStorage());
+    const events = new EventBus();
+    const settings = new SettingsManager({ storage, events });
+    const providers = new ProviderRegistry([new OpenAIProvider()]);
+    const assistant = new AssistantEngine({ settings, providers, events });
+
+    await withMockDocument(doc, async () => {
+      const shadowRoot = doc.createElement('shadow-root');
+      const chatView = new ChatView({
+        assistant,
+        settings,
+        providers,
+        events,
+        scratchblocksRenderer: renderer,
+        shadowRoot,
+        onOpenSettings: () => {}
+      });
+
+      const msgId = 'stream_sb_msg';
+      events.emit('chat:message', { id: msgId, role: 'assistant', content: '', status: 'streaming', timestamp: Date.now(), meta: {} });
+
+      // Phase 1: open fence streaming in 4 chunks -> 0 parses!
+      const openParts = [
+        'Here is how:\n\n```scratchblocks\n',
+        'when green flag clicked\n',
+        'forever\n',
+        '  move (10) steps\n'
+      ];
+      let acc = '';
+      for (const part of openParts) {
+        acc += part;
+        chatView._pendingStreamContent.set(msgId, acc);
+        chatView._flushPendingStreamRenders();
+      }
+      assert.equal(renderer.getStats().parseCount, 0, 'Incomplete streaming fence must NOT invoke scratchblocks.parse');
+
+      // Phase 2: fence closes -> renders ONCE
+      acc += 'end\n```\n\n';
+      chatView._pendingStreamContent.set(msgId, acc);
+      chatView._flushPendingStreamRenders();
+      assert.equal(renderer.getStats().parseCount, 1);
+      assert.equal(renderer.getStats().renderCount, 1);
+
+      const entry = chatView._messageNodes.get(msgId);
+      const firstSvgElement = entry.renderedBlocks.find((rb) => rb.element.querySelector('svg'))?.element.querySelector('svg');
+      assert.ok(firstSvgElement);
+
+      // Phase 3: 30 trailing explanation chunks + finalization -> SVG DOM node reused, parseCount stays 1!
+      for (let i = 0; i < 30; i += 1) {
+        acc += `word${i} `;
+        chatView._pendingStreamContent.set(msgId, acc);
+        chatView._flushPendingStreamRenders();
+      }
+      events.emit('chat:stream-end', {
+        message: { id: msgId, role: 'assistant', content: acc, status: 'complete', timestamp: Date.now(), meta: {} },
+        stopped: false
+      });
+
+      assert.equal(renderer.getStats().parseCount, 1, 'Trailing text must NOT re-parse completed Scratchblocks');
+      assert.equal(renderer.getStats().renderCount, 1, 'Trailing text must NOT re-render completed Scratchblocks');
+      const finalSvg = entry.renderedBlocks.find((rb) => rb.element.querySelector('svg'))?.element.querySelector('svg');
+      assert.equal(finalSvg, firstSvgElement, 'Existing SVG DOM element must be preserved across reconciliation');
+
+      chatView.destroy();
+    });
+  });
+
+  // Test SB-H: Cache reuse, bounded LRU eviction, and invalidation on option changes
+  await test('Test SB-H: LRU cache reuses SVG clones, evicts oldest entries, and invalidates on option change', () => {
+    const { mockWindow } = createMockDomEnvironment();
+    const renderer = new ScratchblocksRenderer({
+      engine: initScratchblocks(mockWindow),
+      maxCacheEntries: 3
+    });
+
+    const a1 = renderer.render('when green flag clicked\nmove (10) steps');
+    const a2 = renderer.render('when green flag clicked\nmove (10) steps');
+    assert.equal(a1.cached, false);
+    assert.equal(a2.cached, true);
+    assert.notEqual(a1.svg, a2.svg, 'Cache hit must return a cloned SVG node, not share mutable DOM');
+    assert.equal(renderer.getStats().hits, 1);
+    assert.equal(renderer.getStats().parseCount, 1);
+
+    // Fill bounded cache beyond maxCacheEntries=3 -> evicts oldest
+    renderer.render('when [space v] key pressed\nshow');
+    renderer.render('when [up arrow v] key pressed\nhide');
+    renderer.render('when [down arrow v] key pressed\nnext costume');
+    assert.equal(renderer.getStats().cacheSize, 3);
+    assert.equal(renderer.getStats().evictions, 1);
+
+    // Option change invalidates cache
+    renderer.setOptions({ scale: 0.9 });
+    assert.equal(renderer.getStats().cacheSize, 0);
+    assert.equal(renderer.getStats().invalidations, 1);
+    const afterOpt = renderer.render('when [down arrow v] key pressed\nnext costume');
+    assert.equal(afterOpt.cached, false);
+  });
+
+  // Test SB-I: Large input handling
+  await test('Test SB-I: enforces character, line, and block count limits with graceful text fallback', () => {
+    const { mockWindow } = createMockDomEnvironment();
+    const renderer = new ScratchblocksRenderer({
+      engine: initScratchblocks(mockWindow),
+      limits: { maxChars: 200, maxLines: 10, maxScripts: 3, maxBlocks: 6 }
+    });
+
+    const tooManyChars = renderer.render(`when green flag clicked\n${'move (10) steps\n'.repeat(20)}`);
+    assert.equal(tooManyChars.ok, false);
+    assert.match(tooManyChars.fallbackReason, /limit/i);
+    assert.equal(renderer.getStats().renderCount, 0);
+
+    const tooManyBlocks = renderer.render(
+      [
+        'when green flag clicked',
+        'move (1) steps',
+        'move (2) steps',
+        'move (3) steps',
+        'move (4) steps',
+        'move (5) steps',
+        'move (6) steps'
+      ].join('\n')
+    );
+    assert.equal(tooManyBlocks.ok, false);
+    assert.match(tooManyBlocks.fallbackReason, /block limit/i);
+    assert.equal(renderer.getStats().renderCount, 0);
+  });
+
+  // Test SB-J: SVG/DOM cleanup after message removal and clearHistory/destroy
+  await test('Test SB-J: cleans up SVG DOM nodes and block controllers on remove, clear, and destroy', async () => {
+    const { doc, mockWindow } = createMockDomEnvironment();
+    const renderer = new ScratchblocksRenderer({ engine: initScratchblocks(mockWindow) });
+    const storage = new StorageService(createMemoryStorage());
+    const events = new EventBus();
+    const settings = new SettingsManager({ storage, events });
+    const providers = new ProviderRegistry([new OpenAIProvider()]);
+    const assistant = new AssistantEngine({ settings, providers, events });
+
+    await withMockDocument(doc, () => {
+      const chatView = new ChatView({
+        assistant,
+        settings,
+        providers,
+        events,
+        scratchblocksRenderer: renderer,
+        shadowRoot: doc.createElement('shadow-root'),
+        onOpenSettings: () => {}
+      });
+
+      events.emit('chat:message', {
+        id: 'cleanup_msg',
+        role: 'assistant',
+        content: '```scratchblocks\nwhen green flag clicked\nshow\n```',
+        status: 'complete',
+        timestamp: Date.now(),
+        meta: {}
+      });
+
+      const entry = chatView._messageNodes.get('cleanup_msg');
+      const sbCtrl = entry.renderedBlocks.find((rb) => rb.controller)?.controller;
+      const viewport = entry.element ? null : entry.renderedBlocks[0].element.querySelector('.ta-sb-viewport');
+      assert.ok(sbCtrl && viewport && viewport.querySelector('svg'));
+
+      events.emit('chat:message-removed', { id: 'cleanup_msg' });
+      assert.equal(viewport.querySelector('svg'), null, 'destroy() must detach SVG children from viewport');
+      assert.equal(chatView._messageNodes.size, 0);
+
+      // Re-add and verify clearHistory cleans up
+      events.emit('chat:message', {
+        id: 'cleanup_msg_2',
+        role: 'assistant',
+        content: '```scratchblocks\nwhen green flag clicked\nhide\n```',
+        status: 'complete',
+        timestamp: Date.now(),
+        meta: {}
+      });
+      const entry2 = chatView._messageNodes.get('cleanup_msg_2');
+      const viewport2 = entry2.renderedBlocks[0].element.querySelector('.ta-sb-viewport');
+      assert.ok(viewport2.querySelector('svg'));
+      assistant.clearHistory();
+      assert.equal(viewport2.querySelector('svg'), null);
+
+      chatView.destroy();
+    });
+  });
+
+  // Test SB-K: Resizing the chat interface updates SVG display size without re-parsing
+  await test('Test SB-K: chat resize updates SVG responsive dimensions without re-parsing or re-rendering', async () => {
+    const { doc, mockWindow } = createMockDomEnvironment();
+    const renderer = new ScratchblocksRenderer({ engine: initScratchblocks(mockWindow) });
+    const storage = new StorageService(createMemoryStorage());
+    const events = new EventBus();
+    const settings = new SettingsManager({ storage, events });
+    const providers = new ProviderRegistry([new OpenAIProvider()]);
+    const assistant = new AssistantEngine({ settings, providers, events });
+
+    const sizedNarrow = computeResponsiveSvgSize({ intrinsicWidth: 380, intrinsicHeight: 120, containerWidth: 320 });
+    assert.ok(sizedNarrow.displayWidth < 380);
+    assert.ok(sizedNarrow.scaleFactor >= 0.72);
+
+    const sizedWide = computeResponsiveSvgSize({ intrinsicWidth: 380, intrinsicHeight: 120, containerWidth: 620 });
+    assert.equal(sizedWide.displayWidth, 380);
+    assert.equal(sizedWide.needsScroll, false);
+
+    await withMockDocument(doc, () => {
+      const chatView = new ChatView({
+        assistant,
+        settings,
+        providers,
+        events,
+        scratchblocksRenderer: renderer,
+        shadowRoot: doc.createElement('shadow-root'),
+        onOpenSettings: () => {}
+      });
+
+      events.emit('chat:message', {
+        id: 'resize_msg',
+        role: 'assistant',
+        content: '```scratchblocks\nwhen green flag clicked\nsay [Hello Scratch world! This is a moderately wide block for resize testing!] for (2) seconds\n```',
+        status: 'complete',
+        timestamp: Date.now(),
+        meta: {}
+      });
+
+      const beforeStats = renderer.getStats();
+      assert.equal(beforeStats.parseCount, 1);
+
+      const svg = chatView._messageNodes.get('resize_msg').renderedBlocks[0].element.querySelector('svg');
+      chatView.handleContainerResize(260);
+      const narrowW = Number.parseFloat(svg.style.width);
+      chatView.handleContainerResize(760);
+      const wideW = Number.parseFloat(svg.style.width);
+
+      assert.ok(wideW >= narrowW, `Expected wideW (${wideW}) >= narrowW (${narrowW})`);
+      assert.equal(renderer.getStats().parseCount, 1, 'Resize must NOT re-parse Scratchblocks');
+      assert.equal(renderer.getStats().renderCount, 1, 'Resize must NOT re-render Scratchblocks SVG');
+      chatView.destroy();
+    });
+  });
+
+  // Test SB-L: Strict separation between visual Scratchblocks examples and workspace verification
+  await test('Test SB-L: visual Scratchblocks examples remain strictly separate from verified live workspace state', async () => {
+    const { doc, mockWindow } = createMockDomEnvironment();
+    const renderer = new ScratchblocksRenderer({ engine: initScratchblocks(mockWindow) });
+    const { events, settings, workspace, registry: toolRegistry } = createWorkspaceStack({ useBlockly: true });
+    settings.setApiKey('sk-visual-sep', 'openai');
+    settings.setSelectedModel('gpt-4o', 'openai');
+
+    // Actual workspace has broken script (change x attached to if.next instead of if.SUBSTACK)
+    const flag = await workspace.createBlock({ opcode: 'event_whenflagclicked' });
+    const ifBlk = await workspace.createBlock({
+      opcode: 'control_if',
+      parentBlockId: flag.blockId,
+      connectionType: 'next'
+    });
+    await workspace.createBlock({
+      opcode: 'motion_changexby',
+      inputs: { DX: -10 },
+      parentBlockId: ifBlk.blockId,
+      connectionType: 'next'
+    });
+
+    let round = 0;
+    const mock = createMockFetch([
+      {
+        match: (url) => url.endsWith('/v1/chat/completions'),
+        respond: () => {
+          round += 1;
+          if (round === 1) {
+            const verifyArgs = JSON.stringify({
+              rootBlockId: flag.blockId,
+              script: [
+                { opcode: 'event_whenflagclicked' },
+                { opcode: 'control_if', statements: { SUBSTACK: [{ opcode: 'motion_changexby', inputs: { DX: -10 } }] } }
+              ]
+            });
+            return {
+              stream: createSSEStream([
+                `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"v_sep","function":{"name":"verify_script","arguments":${JSON.stringify(verifyArgs)}}}]}}]}\n\n`,
+                'data: [DONE]\n\n'
+              ])
+            };
+          }
+          return {
+            stream: createSSEStream([
+              'data: {"choices":[{"delta":{"content":"Here is a visual example of the goal:\\n\\n```scratchblocks\\nwhen green flag clicked\\nif <key [left arrow v] pressed?> then\\n  change x by (-10)\\nend\\n```\\n\\nWorkspace check done."},"finish_reason":"stop"}]}\n\n',
+              'data: [DONE]\n\n'
+            ])
+          };
+        }
+      }
+    ]);
+
+    const providers = new ProviderRegistry([new OpenAIProvider({ fetchFn: mock.fn })]);
+    const engine = new AssistantEngine({ settings, providers, events, toolRegistry });
+
+    const reply = await engine.sendMessage('Check and illustrate.');
+    // Visual example in markdown does NOT trick workspaceReport into claiming verified=true
+    assert.equal(reply.meta.workspaceReport.status, 'verification_failed');
+    assert.equal(reply.meta.workspaceReport.verified, false);
+    assert.match(reply.content, /\[SUBSTACK\]: \(empty\)/);
+
+    // Rendering the reply shows the Visual Example Scratchblocks card alongside the ```text workspace snapshot
+    await withMockDocument(doc, () => {
+      const rendered = renderMarkdown(reply.content, { scratchblocksRenderer: renderer });
+      const sbCard = rendered.querySelector('.ta-sb-card');
+      const codeBlock = rendered.querySelector('.ta-code-block');
+      assert.ok(sbCard && sbCard.querySelector('svg'), 'Visual example renders as Scratchblocks SVG card');
+      assert.equal(sbCard.querySelector('.ta-sb-example-badge').textContent, 'Visual Example');
+      assert.ok(codeBlock && codeBlock.querySelector('.ta-code-lang').textContent === 'text', 'Verified workspace report stays distinct text code block');
+    });
   });
 
   console.log(`\nAll ${passed} verification tests passed.`);

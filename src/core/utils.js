@@ -186,17 +186,20 @@ export function parseMarkdownBlocks(markdownText) {
       const lang = fenceMatch[1].trim();
       const codeLines = [];
       i += 1;
+      let closed = false;
       while (i < lines.length && !lines[i].trimStart().startsWith('```')) {
         codeLines.push(lines[i]);
         i += 1;
       }
       if (i < lines.length && lines[i].trimStart().startsWith('```')) {
+        closed = true;
         i += 1;
       }
       blocks.push({
         type: 'code',
         lang,
-        code: codeLines.join('\n')
+        code: codeLines.join('\n'),
+        closed
       });
       continue;
     }

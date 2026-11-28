@@ -12,5 +12,8 @@
   },
   "devDependencies": {
     "esbuild": "^0.28.2"
+  },
+  "dependencies": {
+    "scratchblocks": "^3.7.1"
   }
 }

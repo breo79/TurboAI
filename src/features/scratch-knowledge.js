@@ -1658,11 +1658,18 @@ export const SCRATCH_PROGRAMMING_GUIDE = [
   '  * End/cap blocks (control_forever, control_stop, control_delete_this_clone) have previousConnection but NO nextConnection (nothing attaches after them).',
   '  * Reporter blocks (outputConnection, round/string/number) fit inside value inputs; Boolean blocks (outputConnection, hexagonal) fit inside boolean inputs.',
   '  * Shadow blocks (math_number, text, dropdown menus) provide default inline values inside value inputs.',
+  '- CRITICAL Connection Distinction (never confuse these!):',
+  '  * "next": attaches a block BELOW the parent block (vertical sequence AFTER a block finishes).',
+  '  * "statement": attaches a stack INSIDE a C-block mouth (inputName "SUBSTACK" or "SUBSTACK2"). Putting a block on "next" of control_if puts it AFTER the if, NOT inside it!',
+  '  * "boolean": attaches a hexagonal Boolean reporter into a boolean input (e.g. control_if CONDITION).',
+  '  * "value": attaches a reporter block into a value input (e.g. DX, STEPS, DEGREES, KEY_OPTION). Shadow dropdown menus like sensing_keypressed KEY_OPTION can be set directly as literal inputs (e.g. inputs: {"KEY_OPTION": "left arrow"}).',
   '- Rotation convention: "counterclockwise" / "left" is motion_turnleft (DEGREES); "clockwise" / "right" is motion_turnright (DEGREES).',
   '- Workspace Tool Discipline:',
   '  * NEVER invent opcodes or input names. Always use discover_blocks / inspect_workspace first if unsure.',
-  '  * Construct scripts in valid hierarchy (Hat -> next -> Control/Command; C-block -> SUBSTACK -> inner blocks), set numeric/text inputs, and call inspect_script afterwards to verify the result in the workspace.',
-  '  * If a connection or edit fails, report the failure honestly; never pretend an unverified edit succeeded.'
+  '  * For multi-block or nested scripts, prefer build_script with an explicit structured plan (script -> statements/inputs/next) so dependency creation, slot verification, and controlled repair run together.',
+  '  * If building block-by-block, always specify connectionType ("statement", "boolean", "value", or "next") and inputName accurately, and run verify_script / inspect_script afterwards.',
+  '  * NEVER claim a block is inside an if/forever/repeat block unless the live workspace inspection or verify_script result explicitly confirms SUBSTACK/SUBSTACK2 ownership.',
+  '  * If a connection, repair, or verification fails, report the actual workspace state and what failed honestly.'
 ].join('\n');
 
 function inferCategoryFromOpcode(opcode) {
@@ -1730,18 +1737,33 @@ function extractShadowFromConnection(connection) {
   };
 }
 
-function extractInputsFromBlockInstance(block) {
+function isBooleanCheck(check) {
+  if (typeof check === 'string') return check === 'Boolean';
+  return Array.isArray(check) && check.includes('Boolean');
+}
+
+function getCheckTypeName(check, fallback = null) {
+  if (typeof check === 'string' && check) return check;
+  if (Array.isArray(check) && check.length > 0) return check[0];
+  return fallback;
+}
+
+function extractInputsFromBlockInstance(block, fallbackInputs = []) {
   const inputs = [];
   if (!Array.isArray(block?.inputList)) return inputs;
 
   for (const input of block.inputList) {
     if (!input?.name) continue;
+    const fb = Array.isArray(fallbackInputs)
+      ? fallbackInputs.find((item) => item?.name === input.name)
+      : null;
+
     if (input.type === BLOCKLY_STATEMENT_INPUT) {
       inputs.push({ name: input.name, type: 'statement' });
     } else if (input.type === BLOCKLY_VALUE_INPUT) {
       const check = input.connection?.check_;
-      const isBoolean = Array.isArray(check) && check.includes('Boolean');
-      const shadow = extractShadowFromConnection(input.connection);
+      const isBoolean = isBooleanCheck(check) || fb?.type === 'boolean';
+      const shadow = extractShadowFromConnection(input.connection) || fb?.shadow || null;
       inputs.push({
         name: input.name,
         type: isBoolean ? 'boolean' : 'value',
@@ -1905,9 +1927,11 @@ export class ScratchKnowledge {
       const hasPrevious = Boolean(flyoutBlock.previousConnection);
       const hasNext = Boolean(flyoutBlock.nextConnection);
       const hasOutput = Boolean(flyoutBlock.outputConnection);
-      const check = flyoutBlock.outputConnection?.check_;
-      const outputType = Array.isArray(check) ? check[0] : fallback?.outputType || null;
-      const inputs = extractInputsFromBlockInstance(flyoutBlock);
+      const outputType = getCheckTypeName(
+        flyoutBlock.outputConnection?.check_,
+        fallback?.outputType || null
+      );
+      const inputs = extractInputsFromBlockInstance(flyoutBlock, fallback?.inputs || []);
       const fields = extractFieldsFromBlockInstance(flyoutBlock);
       const isShadow = typeof flyoutBlock.isShadow === 'function' ? flyoutBlock.isShadow() : false;
 
@@ -1964,6 +1988,18 @@ export class ScratchKnowledge {
 
   isSupportedOpcode(opcode) {
     return this.discoverBlock(opcode) !== null;
+  }
+
+  getInputDefinition(opcode, inputName) {
+    const def = this.discoverBlock(opcode);
+    if (!def || !inputName) return null;
+    return def.inputs.find((i) => i.name === inputName) || null;
+  }
+
+  getStatementInputs(opcode) {
+    const def = this.discoverBlock(opcode);
+    if (!def) return [];
+    return def.inputs.filter((i) => i.type === 'statement');
   }
 
   listBlocks({ category = '', search = '', includeShadows = false, limit = 40 } = {}) {

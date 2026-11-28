@@ -14,7 +14,8 @@ const BANNER = [
   '// Name: TurboAI',
   '// ID: turboai',
   '// Description: Modular AI programming assistant for TurboWarp.',
-  '// License: MIT'
+  '// License: MIT',
+  '// Third-Party Notice: Includes scratchblocks (Copyright (c) 2013-2021, Tim Radvan, MIT License).'
 ].join('\n');
 
 function readPackageVersion() {
