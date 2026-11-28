@@ -432,7 +432,7 @@ export class SettingsView {
   _renderModelStatus() {
     const status = this._refs.modelStatus;
     status.textContent = this._modelStatusText || '';
-    status.style.color = this._modelStatusError ? '#fca5a5' : '';
+    status.style.color = this._modelStatusError ? '#ff8a8a' : '';
   }
 
   _updateParameterCapabilities() {

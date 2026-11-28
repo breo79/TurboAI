@@ -50,7 +50,8 @@ const ui = new TurboAIInterface({
   settings,
   providers,
   projectInspector,
-  events
+  events,
+  storage
 });
 
 // Mount the isolated Shadow DOM launcher when running in a browser document.
@@ -64,9 +65,9 @@ class TurboAIExtension {
     return {
       id: 'turboai',
       name: 'TurboAI',
-      color1: '#4C5FD5',
-      color2: '#3B4BB8',
-      color3: '#2E3B96',
+      color1: '#FF4C4C',
+      color2: '#E03E3E',
+      color3: '#C23030',
       blocks: [
         {
           opcode: 'openAssistant',

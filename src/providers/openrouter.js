@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../core/utils.js';
 import {
   AIProvider,
   ProviderError,
@@ -137,6 +138,62 @@ export class OpenRouterProvider extends AIProvider {
         'X-Title': 'TurboAI'
       },
       body
+    };
+  }
+
+  buildStreamRequest(params) {
+    const request = this.buildRequest(params);
+    request.headers = {
+      ...request.headers,
+      Accept: 'text/event-stream'
+    };
+    request.body = {
+      ...request.body,
+      stream: true
+    };
+    return request;
+  }
+
+  parseStreamEvent({ data }) {
+    const trimmed = typeof data === 'string' ? data.trim() : '';
+    if (!trimmed) return null;
+    if (trimmed === '[DONE]') {
+      return { done: true };
+    }
+
+    const parsed = safeJsonParse(trimmed, null);
+    if (parsed === null) {
+      throw new ProviderError('OpenRouter returned malformed stream data.', {
+        providerId: this.id,
+        code: 'stream_parse_error'
+      });
+    }
+
+    if (parsed.error) {
+      throw this.normalizeError(
+        parsed.error.code || 500,
+        parsed,
+        parsed.error.message || 'OpenRouter stream error'
+      );
+    }
+
+    const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : null;
+    if (choice?.finish_reason === 'error') {
+      throw new ProviderError('OpenRouter stream terminated with an error.', {
+        providerId: this.id,
+        code: 'stream_error',
+        details: parsed
+      });
+    }
+
+    const textDelta = typeof choice?.delta?.content === 'string' ? choice.delta.content : '';
+
+    return {
+      textDelta,
+      finishReason: choice?.finish_reason || null,
+      model: parsed.model || null,
+      usage: parsed.usage || null,
+      done: false
     };
   }
 

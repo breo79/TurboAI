@@ -52,6 +52,100 @@ export function sortDiscoveredModels(models) {
 }
 
 /**
+ * Parse a Server-Sent Events (SSE) response body incrementally.
+ * Handles partial UTF-8 bytes, split lines across chunks, SSE comment lines,
+ * multi-line data fields, and immediate reader cancellation on AbortSignal.
+ */
+export async function consumeSSEStream(response, { onEvent, onFirstByte, signal } = {}) {
+  if (!response?.body || typeof response.body.getReader !== 'function') {
+    throw new Error('ReadableStream is unavailable on response body.');
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let firstByteSeen = false;
+  let stopRequested = false;
+
+  const onAbort = () => {
+    stopRequested = true;
+    reader.cancel().catch(() => {});
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  const flushBlock = (block) => {
+    const lines = block.split('\n');
+    let eventName = 'message';
+    const dataLines = [];
+
+    for (const line of lines) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim() || 'message';
+      } else if (line.startsWith('data:')) {
+        const value = line.slice(5);
+        dataLines.push(value.startsWith(' ') ? value.slice(1) : value);
+      }
+    }
+
+    if (dataLines.length === 0) return false;
+    const shouldStop = onEvent?.({ event: eventName, data: dataLines.join('\n') });
+    return shouldStop === false;
+  };
+
+  try {
+    while (!stopRequested) {
+      const { value, done } = await reader.read();
+      if (done) break;
+
+      if (!firstByteSeen && value && value.byteLength > 0) {
+        firstByteSeen = true;
+        onFirstByte?.();
+      }
+
+      buffer += decoder.decode(value, { stream: true });
+      buffer = buffer.replace(/\r\n?/g, '\n');
+
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary !== -1) {
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        if (block.trim() && flushBlock(block)) {
+          stopRequested = true;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        boundary = buffer.indexOf('\n\n');
+      }
+    }
+
+    if (!stopRequested) {
+      buffer += decoder.decode();
+      buffer = buffer.replace(/\r\n?/g, '\n');
+      if (buffer.trim()) {
+        flushBlock(buffer);
+      }
+    }
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if already released
+    }
+  }
+}
+
+/**
  * Base interface for AI providers.
  */
 export class AIProvider {
@@ -127,6 +221,22 @@ export class AIProvider {
   }
 
   /**
+   * Build the HTTP request payload for streaming chat completion.
+   * Subclasses override this to enable provider-specific streaming.
+   */
+  buildStreamRequest(params) {
+    return this.buildRequest(params);
+  }
+
+  /**
+   * Parse a single SSE event from a streaming response into:
+   * { textDelta?: string, thinking?: boolean, done?: boolean, finishReason?: string, usage?: object, model?: string }
+   */
+  parseStreamEvent(_sseEvent, _state) {
+    throw new Error(`${this.name} must implement parseStreamEvent().`);
+  }
+
+  /**
    * Parse the provider's chat completion response into a common shape.
    */
   parseResponse(_data) {
@@ -162,19 +272,7 @@ export class AIProvider {
     });
   }
 
-  /**
-   * Execute a chat completion request through the provider's common lifecycle.
-   */
-  async chat({
-    apiKey,
-    model,
-    messages,
-    systemPrompt = '',
-    temperature = null,
-    maxTokens = null,
-    modelInfo = null,
-    signal
-  }) {
+  _validateChatInputs(apiKey, model) {
     if (!apiKey || !String(apiKey).trim()) {
       throw new ProviderError(`${this.name} API key is required.`, {
         providerId: this.id,
@@ -188,6 +286,22 @@ export class AIProvider {
         code: 'missing_model'
       });
     }
+  }
+
+  /**
+   * Execute a non-streaming chat completion request.
+   */
+  async chat({
+    apiKey,
+    model,
+    messages,
+    systemPrompt = '',
+    temperature = null,
+    maxTokens = null,
+    modelInfo = null,
+    signal
+  }) {
+    this._validateChatInputs(apiKey, model);
 
     const request = this.buildRequest({
       apiKey: String(apiKey).trim(),
@@ -207,6 +321,169 @@ export class AIProvider {
     });
 
     return this.parseResponse(data, model);
+  }
+
+  /**
+   * Execute a live streaming chat completion request and emit incremental deltas.
+   */
+  async chatStream({
+    apiKey,
+    model,
+    messages,
+    systemPrompt = '',
+    temperature = null,
+    maxTokens = null,
+    modelInfo = null,
+    signal,
+    onNetworkStart,
+    onFirstByte,
+    onDelta,
+    onThinking
+  }) {
+    this._validateChatInputs(apiKey, model);
+
+    if (typeof this._fetch !== 'function') {
+      throw new ProviderError('Fetch API is unavailable in this environment.', {
+        providerId: this.id,
+        code: 'fetch_unavailable'
+      });
+    }
+
+    const request = this.buildStreamRequest({
+      apiKey: String(apiKey).trim(),
+      model: String(model).trim(),
+      messages: Array.isArray(messages) ? messages : [],
+      systemPrompt,
+      temperature,
+      maxTokens,
+      modelInfo
+    });
+
+    onNetworkStart?.();
+
+    let response;
+    try {
+      response = await this._fetch(request.url, {
+        method: request.method || 'POST',
+        headers: request.headers,
+        body: JSON.stringify(request.body),
+        signal
+      });
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        throw new ProviderError('Request was cancelled.', {
+          providerId: this.id,
+          code: 'aborted'
+        });
+      }
+      throw new ProviderError(
+        `Network error communicating with ${this.name}: ${err?.message || 'Request failed'}`,
+        {
+          providerId: this.id,
+          code: 'network_error',
+          retryable: true
+        }
+      );
+    }
+
+    if (!response.ok) {
+      const rawText = await response.text();
+      const parsed = safeJsonParse(rawText, null);
+      throw this.normalizeError(response.status, parsed, rawText || response.statusText);
+    }
+
+    // Fallback when running with a non-streaming response mock or environment
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      const rawText = await response.text();
+      onFirstByte?.();
+      const parsed = safeJsonParse(rawText, null);
+      if (parsed === null) {
+        throw new ProviderError(`${this.name} returned an invalid JSON response.`, {
+          providerId: this.id,
+          status: response.status,
+          code: 'invalid_json'
+        });
+      }
+      const result = this.parseResponse(parsed, model);
+      if (result.content) {
+        onDelta?.(result.content, result.content);
+      }
+      return result;
+    }
+
+    let accumulated = '';
+    let resolvedModel = String(model).trim();
+    let finishReason = 'stop';
+    let usage = null;
+    const streamState = {};
+
+    try {
+      await consumeSSEStream(response, {
+        signal,
+        onFirstByte,
+        onEvent: (sseEvent) => {
+          const parsed = this.parseStreamEvent(sseEvent, streamState);
+          if (!parsed) return true;
+
+          if (parsed.model) resolvedModel = parsed.model;
+          if (parsed.finishReason) finishReason = parsed.finishReason;
+          if (parsed.usage) usage = parsed.usage;
+
+          if (parsed.thinking && !accumulated) {
+            onThinking?.();
+          }
+
+          if (parsed.textDelta) {
+            accumulated += parsed.textDelta;
+            onDelta?.(parsed.textDelta, accumulated);
+          }
+
+          if (parsed.done) {
+            return false;
+          }
+          return true;
+        }
+      });
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        throw err;
+      }
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        throw new ProviderError('Request was cancelled.', {
+          providerId: this.id,
+          code: 'aborted'
+        });
+      }
+      throw new ProviderError(
+        `Stream interrupted for ${this.name}: ${err?.message || 'Connection closed unexpectedly'}`,
+        {
+          providerId: this.id,
+          code: 'stream_error',
+          retryable: true
+        }
+      );
+    }
+
+    if (signal?.aborted) {
+      throw new ProviderError('Request was cancelled.', {
+        providerId: this.id,
+        code: 'aborted'
+      });
+    }
+
+    if (!accumulated.trim()) {
+      throw new ProviderError(`${this.name} returned an empty response.`, {
+        providerId: this.id,
+        code: 'empty_response'
+      });
+    }
+
+    return {
+      content: accumulated,
+      finishReason,
+      usage,
+      model: resolvedModel
+    };
   }
 }
 

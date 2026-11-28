@@ -21,8 +21,9 @@ TurboAI/
 │   │   └── gemini.js          # Google Gemini API adapter
 │   ├── ui/
 │   │   ├── components.js      # Lightweight DOM helpers, SVG icons, markdown renderer & CSS
-│   │   ├── chat.js            # Conversational chat view
+│   │   ├── chat.js            # Conversational chat view with live streaming
 │   │   ├── settings.js        # General & Miscellaneous settings UI
+│   │   ├── window.js          # Draggable, resizable & viewport-clamped window controller
 │   │   └── interface.js       # Shadow DOM host & floating drawer shell
 │   └── features/
 │       ├── project.js         # Read-only Scratch VM inspector & mutation safety guard
@@ -69,6 +70,11 @@ Models are discovered dynamically from each provider's live catalog (no hardcode
 - **Session-only vs. Remembered Keys**: By default, **Remember API key** is OFF and your key stays in memory for the current session only. Enabling **Remember API key** saves the key in browser `localStorage` **unencrypted** (clearly warned in the UI; avoid enabling on shared devices).
 - **Teacher Mode** (*Settings → Miscellaneous*, default **OFF**): Instructs TurboAI to teach *what*, *where*, and *why* to change with step-by-step block examples while strictly prohibiting direct project edits.
 - **Allow Swearing** (*Settings → Miscellaneous*, default **ON**): Controls whether TurboAI may use natural, context-appropriate casual profanity (without ever insulting or harassing the user) via its system instructions.
+
+## Chat Experience & Window Controls
+
+- **Live Streaming**: OpenAI, OpenRouter, and Google Gemini responses stream incrementally via Server-Sent Events (SSE) with coalesced Markdown updates and `AbortController` cancellation (**Stop** preserves already received text).
+- **TurboWarp Dark Theme & Movable Window**: The Shadow DOM drawer matches TurboWarp's dark theme, can be dragged by its header bar, resized from its edges/bottom corners, stays clamped within the viewport, and persists its last size/position.
 
 ## Future Architecture
 

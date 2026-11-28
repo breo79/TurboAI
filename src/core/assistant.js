@@ -1,4 +1,4 @@
-import { generateId } from './utils.js';
+import { generateId, nowMs } from './utils.js';
 
 /**
  * Modular, centralized assistant instruction builders.
@@ -106,9 +106,36 @@ export function buildSystemPrompt({
   return sections.join('\n\n');
 }
 
+function roundMs(delta) {
+  return Number.isFinite(delta) && delta >= 0 ? Math.round(delta * 100) / 100 : null;
+}
+
+/**
+ * Compute stage-by-stage timing metrics for latency diagnostics.
+ */
+export function summarizeTimings(t = {}) {
+  const prepareMs = t.preparedAt != null && t.submittedAt != null ? roundMs(t.preparedAt - t.submittedAt) : null;
+  const ttfbMs = t.firstByteAt != null && t.networkStartAt != null ? roundMs(t.firstByteAt - t.networkStartAt) : null;
+  const ttftMs = t.firstTextAt != null && t.submittedAt != null ? roundMs(t.firstTextAt - t.submittedAt) : null;
+  const streamMs =
+    t.completedAt != null && t.firstTextAt != null ? roundMs(t.completedAt - t.firstTextAt) : null;
+  const totalMs = t.completedAt != null && t.submittedAt != null ? roundMs(t.completedAt - t.submittedAt) : null;
+  const renderMs =
+    t.renderedAt != null && t.completedAt != null ? roundMs(t.renderedAt - t.completedAt) : null;
+
+  return {
+    prepareMs,
+    ttfbMs,
+    ttftMs,
+    streamMs,
+    totalMs,
+    renderMs
+  };
+}
+
 /**
  * Coordinates conversation history, system prompt composition, model discovery,
- * and chat requests across providers.
+ * and streaming chat requests across providers.
  */
 export class AssistantEngine {
   constructor({ settings, providers, events, projectInspector = null } = {}) {
@@ -119,17 +146,47 @@ export class AssistantEngine {
     this._messages = [];
     this._abortController = null;
     this._generating = false;
+    this._activeRunId = 0;
+    this._lastTimings = null;
+    this._rawTimingsByMessageId = new Map();
   }
 
   getHistory() {
     return [...this._messages];
   }
 
-  clearHistory() {
-    if (this._generating) {
-      this.abort();
+  getLastTimings() {
+    return this._lastTimings ? { ...this._lastTimings } : null;
+  }
+
+  recordRenderComplete(messageId) {
+    const raw = this._rawTimingsByMessageId.get(messageId);
+    if (!raw) return null;
+    raw.renderedAt = nowMs();
+    const summary = summarizeTimings(raw);
+    this._lastTimings = summary;
+
+    const target = this._messages.find((m) => m.id === messageId);
+    if (target?.meta) {
+      target.meta.timings = summary;
     }
+
+    if (typeof __TURBOAI_DEV__ !== 'undefined' && __TURBOAI_DEV__) {
+      console.debug('[TurboAI timings]', summary);
+    }
+    return summary;
+  }
+
+  clearHistory() {
+    this._activeRunId += 1;
+    if (this._abortController) {
+      this._abortController.abort();
+      this._abortController = null;
+    }
+    this._generating = false;
     this._messages = [];
+    this._rawTimingsByMessageId.clear();
+    this._events?.emit('chat:loading', { loading: false });
     this._events?.emit('chat:cleared', {});
   }
 
@@ -150,7 +207,10 @@ export class AssistantEngine {
    */
   getContextMessages({ maxMessages = 30 } = {}) {
     const valid = this._messages.filter(
-      (msg) => (msg.role === 'user' || msg.role === 'assistant') && !msg.isError
+      (msg) =>
+        (msg.role === 'user' || (msg.role === 'assistant' && msg.content)) &&
+        !msg.isError &&
+        msg.status !== 'streaming'
     );
     if (valid.length <= maxMessages) {
       return valid.map((msg) => ({ role: msg.role, content: msg.content }));
@@ -209,7 +269,10 @@ export class AssistantEngine {
     }
   }
 
-  async sendMessage(text, { includeProjectContext = true } = {}) {
+  async sendMessage(
+    text,
+    { includeProjectContext = true, stream = true, submittedAt = nowMs() } = {}
+  ) {
     const trimmed = typeof text === 'string' ? text.trim() : '';
     if (!trimmed) {
       throw new Error('Cannot send an empty message.');
@@ -265,15 +328,49 @@ export class AssistantEngine {
       return errMsg;
     }
 
+    const runId = ++this._activeRunId;
+    const timings = {
+      submittedAt,
+      preparedAt: null,
+      networkStartAt: null,
+      firstByteAt: null,
+      firstTextAt: null,
+      completedAt: null,
+      renderedAt: null
+    };
+
+    const assistantMsg = {
+      id: generateId('msg'),
+      role: 'assistant',
+      content: '',
+      status: 'streaming',
+      timestamp: Date.now(),
+      meta: {
+        providerId,
+        providerName: provider.name,
+        model: modelId,
+        teacherMode: this._settings.isTeacherMode(),
+        usage: null,
+        stopped: false,
+        interrupted: false,
+        timings: null
+      }
+    };
+
+    this._rawTimingsByMessageId.set(assistantMsg.id, timings);
+    this._messages.push(assistantMsg);
     this._generating = true;
     this._abortController = new AbortController();
-    this._events?.emit('chat:loading', { loading: true });
+
+    this._events?.emit('chat:message', assistantMsg);
+    this._events?.emit('chat:loading', { loading: true, messageId: assistantMsg.id });
 
     try {
-      const systemPrompt = this.getSystemPrompt({ includeProjectContext });
       const contextMessages = this.getContextMessages();
+      const systemPrompt = this.getSystemPrompt({ includeProjectContext });
+      timings.preparedAt = nowMs();
 
-      const result = await provider.chat({
+      const requestParams = {
         apiKey,
         model: modelId,
         messages: contextMessages,
@@ -282,27 +379,106 @@ export class AssistantEngine {
         maxTokens: this._settings.getMaxTokens(),
         modelInfo,
         signal: this._abortController.signal
-      });
-
-      const assistantMsg = {
-        id: generateId('msg'),
-        role: 'assistant',
-        content: result.content,
-        timestamp: Date.now(),
-        meta: {
-          providerId,
-          providerName: provider.name,
-          model: result.model || modelId,
-          teacherMode: this._settings.isTeacherMode(),
-          usage: result.usage || null
-        }
       };
 
-      this._messages.push(assistantMsg);
-      this._events?.emit('chat:message', assistantMsg);
+      const result = stream
+        ? await provider.chatStream({
+            ...requestParams,
+            onNetworkStart: () => {
+              if (runId !== this._activeRunId) return;
+              timings.networkStartAt = nowMs();
+            },
+            onFirstByte: () => {
+              if (runId !== this._activeRunId) return;
+              if (timings.firstByteAt === null) {
+                timings.firstByteAt = nowMs();
+              }
+            },
+            onThinking: () => {
+              if (runId !== this._activeRunId) return;
+              this._events?.emit('chat:stream-status', {
+                id: assistantMsg.id,
+                phase: 'thinking'
+              });
+            },
+            onDelta: (delta) => {
+              if (runId !== this._activeRunId) return;
+              if (timings.firstTextAt === null && delta) {
+                timings.firstTextAt = nowMs();
+              }
+              assistantMsg.content += delta;
+              this._events?.emit('chat:stream-delta', {
+                id: assistantMsg.id,
+                delta,
+                content: assistantMsg.content
+              });
+            }
+          })
+        : await (() => {
+            timings.networkStartAt = nowMs();
+            return provider.chat(requestParams);
+          })();
+
+      if (runId !== this._activeRunId) {
+        return assistantMsg;
+      }
+
+      if (!stream && result?.content) {
+        timings.firstByteAt = nowMs();
+        timings.firstTextAt = timings.firstByteAt;
+        assistantMsg.content = result.content;
+      }
+
+      timings.completedAt = nowMs();
+      assistantMsg.status = 'complete';
+      assistantMsg.meta.model = result?.model || modelId;
+      assistantMsg.meta.usage = result?.usage || null;
+      assistantMsg.meta.timings = summarizeTimings(timings);
+      this._lastTimings = assistantMsg.meta.timings;
+
+      this._events?.emit('chat:stream-end', {
+        message: assistantMsg,
+        stopped: false
+      });
       return assistantMsg;
     } catch (err) {
+      if (runId !== this._activeRunId) {
+        return assistantMsg;
+      }
+
+      timings.completedAt = nowMs();
       const aborted = err?.code === 'aborted';
+
+      if (aborted && assistantMsg.content.length > 0) {
+        assistantMsg.status = 'stopped';
+        assistantMsg.meta.stopped = true;
+        assistantMsg.meta.timings = summarizeTimings(timings);
+        this._lastTimings = assistantMsg.meta.timings;
+        this._events?.emit('chat:stream-end', {
+          message: assistantMsg,
+          stopped: true
+        });
+        return assistantMsg;
+      }
+
+      if (!aborted && assistantMsg.content.length > 0) {
+        assistantMsg.status = 'error';
+        assistantMsg.meta.interrupted = true;
+        assistantMsg.meta.timings = summarizeTimings(timings);
+        this._lastTimings = assistantMsg.meta.timings;
+        this._events?.emit('chat:stream-end', {
+          message: assistantMsg,
+          interrupted: true
+        });
+      } else {
+        const idx = this._messages.indexOf(assistantMsg);
+        if (idx !== -1) {
+          this._messages.splice(idx, 1);
+        }
+        this._rawTimingsByMessageId.delete(assistantMsg.id);
+        this._events?.emit('chat:message-removed', { id: assistantMsg.id });
+      }
+
       const errorMsg = {
         id: generateId('err'),
         role: 'error',
@@ -320,9 +496,11 @@ export class AssistantEngine {
       this._events?.emit('chat:message', errorMsg);
       return errorMsg;
     } finally {
-      this._generating = false;
-      this._abortController = null;
-      this._events?.emit('chat:loading', { loading: false });
+      if (runId === this._activeRunId) {
+        this._generating = false;
+        this._abortController = null;
+        this._events?.emit('chat:loading', { loading: false });
+      }
     }
   }
 }

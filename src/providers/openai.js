@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../core/utils.js';
 import {
   AIProvider,
   ProviderError,
@@ -149,6 +150,61 @@ export class OpenAIProvider extends AIProvider {
         Authorization: `Bearer ${apiKey}`
       },
       body
+    };
+  }
+
+  buildStreamRequest(params) {
+    const request = this.buildRequest(params);
+    request.headers = {
+      ...request.headers,
+      Accept: 'text/event-stream'
+    };
+    request.body = {
+      ...request.body,
+      stream: true,
+      stream_options: { include_usage: true }
+    };
+    return request;
+  }
+
+  parseStreamEvent({ data }) {
+    const trimmed = typeof data === 'string' ? data.trim() : '';
+    if (!trimmed) return null;
+    if (trimmed === '[DONE]') {
+      return { done: true };
+    }
+
+    const parsed = safeJsonParse(trimmed, null);
+    if (parsed === null) {
+      throw new ProviderError('OpenAI returned malformed stream data.', {
+        providerId: this.id,
+        code: 'stream_parse_error'
+      });
+    }
+
+    if (parsed.error) {
+      throw this.normalizeError(parsed.error.status || 500, parsed, parsed.error.message);
+    }
+
+    const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : null;
+    const rawDelta = choice?.delta?.content;
+
+    let textDelta = '';
+    if (typeof rawDelta === 'string') {
+      textDelta = rawDelta;
+    } else if (Array.isArray(rawDelta)) {
+      textDelta = rawDelta
+        .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
+        .map((part) => part.text)
+        .join('');
+    }
+
+    return {
+      textDelta,
+      finishReason: choice?.finish_reason || null,
+      model: parsed.model || null,
+      usage: parsed.usage || null,
+      done: false
     };
   }
 

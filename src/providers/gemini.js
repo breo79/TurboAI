@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../core/utils.js';
 import {
   AIProvider,
   ProviderError,
@@ -120,6 +121,77 @@ export class GeminiProvider extends AIProvider {
         'x-goog-api-key': apiKey
       },
       body
+    };
+  }
+
+  buildStreamRequest(params) {
+    const cleanModel = stripModelPrefix(params.model);
+    const request = this.buildRequest(params);
+    return {
+      ...request,
+      url: `${GEMINI_BASE_URL}/models/${encodeURIComponent(cleanModel)}:streamGenerateContent?alt=sse`,
+      headers: {
+        ...request.headers,
+        Accept: 'text/event-stream'
+      }
+    };
+  }
+
+  parseStreamEvent({ data }) {
+    const trimmed = typeof data === 'string' ? data.trim() : '';
+    if (!trimmed) return null;
+    if (trimmed === '[DONE]') {
+      return { done: true };
+    }
+
+    const parsed = safeJsonParse(trimmed, null);
+    if (parsed === null) {
+      throw new ProviderError('Gemini returned malformed stream data.', {
+        providerId: this.id,
+        code: 'stream_parse_error'
+      });
+    }
+
+    if (parsed.error) {
+      throw this.normalizeError(
+        parsed.error.code || 500,
+        parsed,
+        parsed.error.message || 'Gemini stream error'
+      );
+    }
+
+    if (parsed?.promptFeedback?.blockReason) {
+      throw new ProviderError(
+        `Gemini blocked the request (${parsed.promptFeedback.blockReason}).`,
+        {
+          providerId: this.id,
+          code: 'content_blocked',
+          details: parsed
+        }
+      );
+    }
+
+    const candidate = Array.isArray(parsed?.candidates) ? parsed.candidates[0] : null;
+    const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+
+    let hasThinking = false;
+    const visibleParts = [];
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.thought) {
+        hasThinking = true;
+      } else if (typeof part.text === 'string') {
+        visibleParts.push(part.text);
+      }
+    }
+
+    return {
+      textDelta: visibleParts.join(''),
+      thinking: hasThinking && visibleParts.length === 0,
+      finishReason: candidate?.finishReason || null,
+      usage: parsed.usageMetadata || null,
+      model: parsed.modelVersion || null,
+      done: false
     };
   }
 

@@ -9,6 +9,28 @@ export function generateId(prefix = 'id') {
   return `${prefix}_${time}_${rand}`;
 }
 
+export function nowMs() {
+  if (
+    typeof globalThis.performance !== 'undefined' &&
+    typeof globalThis.performance.now === 'function'
+  ) {
+    return globalThis.performance.now();
+  }
+  return Date.now();
+}
+
+export function formatTimestamp(ts) {
+  if (!Number.isFinite(ts)) return '';
+  try {
+    return new Date(ts).toLocaleTimeString([], {
+      hour: 'numeric',
+      minute: '2-digit'
+    });
+  } catch {
+    return '';
+  }
+}
+
 export function clamp(value, min, max, fallback) {
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;

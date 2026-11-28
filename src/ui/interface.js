@@ -1,20 +1,23 @@
 import { ChatView } from './chat.js';
 import { UI_STYLES, createIcon, el } from './components.js';
 import { SettingsView } from './settings.js';
+import { PanelWindowController } from './window.js';
 
 const HOST_ELEMENT_ID = 'turboai-extension-host';
 
 /**
  * Top-level Shadow DOM UI shell for TurboAI.
- * Isolates all injected styles and DOM elements from TurboWarp's editor UI.
+ * Isolates all injected styles and DOM elements from TurboWarp's editor UI,
+ * and supports dragging, multi-edge resizing, and viewport-clamped persistence.
  */
 export class TurboAIInterface {
-  constructor({ assistant, settings, providers, projectInspector, events }) {
+  constructor({ assistant, settings, providers, projectInspector, events, storage = null }) {
     this._assistant = assistant;
     this._settings = settings;
     this._providers = providers;
     this._projectInspector = projectInspector;
     this._events = events;
+    this._storage = storage;
 
     this._mounted = false;
     this._open = false;
@@ -31,6 +34,7 @@ export class TurboAIInterface {
 
     this._chatView = null;
     this._settingsView = null;
+    this._windowController = null;
     this._unsubscribers = [];
   }
 
@@ -79,7 +83,7 @@ export class TurboAIInterface {
         title: 'Open TurboAI Assistant',
         onclick: () => this.toggle()
       },
-      createIcon('sparkle', 16),
+      createIcon('sparkle', 15),
       el('span', { textContent: 'TurboAI' }),
       this._launcherTeacherBadge
     );
@@ -114,7 +118,7 @@ export class TurboAIInterface {
         title: 'Close TurboAI',
         onclick: () => this.close()
       },
-      createIcon('close', 15)
+      createIcon('close', 14)
     );
 
     const header = el(
@@ -123,7 +127,7 @@ export class TurboAIInterface {
       el(
         'div',
         { className: 'ta-brand' },
-        el('span', { className: 'ta-brand-icon' }, createIcon('sparkle', 15)),
+        el('span', { className: 'ta-brand-icon' }, createIcon('sparkle', 14)),
         el('span', { textContent: 'TurboAI' })
       ),
       el(
@@ -152,11 +156,38 @@ export class TurboAIInterface {
 
     this._body = el('div', { className: 'ta-body' }, this._chatView.root, this._settingsView.root);
 
-    this._panel = el('aside', { className: 'ta-panel ta-hidden' }, header, this._body);
+    const resizeLeft = el('div', { className: 'ta-resize-left', title: 'Resize horizontally' });
+    const resizeRight = el('div', { className: 'ta-resize-right', title: 'Resize horizontally' });
+    const resizeBottom = el('div', { className: 'ta-resize-bottom', title: 'Resize vertically' });
+    const resizeBl = el('div', { className: 'ta-resize-bl', title: 'Resize' });
+    const resizeBr = el('div', { className: 'ta-resize-br', title: 'Resize' });
+
+    this._panel = el(
+      'aside',
+      { className: 'ta-panel ta-hidden' },
+      header,
+      this._body,
+      resizeLeft,
+      resizeRight,
+      resizeBottom,
+      resizeBl,
+      resizeBr
+    );
 
     this._shadow.appendChild(this._launcher);
     this._shadow.appendChild(this._panel);
     document.body.appendChild(this._host);
+
+    this._windowController = new PanelWindowController({
+      panelEl: this._panel,
+      storage: this._storage
+    });
+    this._windowController.attachDragHandle(header);
+    this._windowController.attachResizeHandle(resizeLeft, 'left');
+    this._windowController.attachResizeHandle(resizeRight, 'right');
+    this._windowController.attachResizeHandle(resizeBottom, 'bottom');
+    this._windowController.attachResizeHandle(resizeBl, 'bottom-left');
+    this._windowController.attachResizeHandle(resizeBr, 'bottom-right');
 
     this._unsubscribers.push(
       this._events.on('misc:changed', () => this._syncLauncherBadge()),
@@ -180,6 +211,7 @@ export class TurboAIInterface {
     }
     this._open = true;
     this._panel.classList.remove('ta-hidden');
+    this._windowController?.clampToViewport();
     this.setTab(tab);
   }
 
@@ -220,6 +252,8 @@ export class TurboAIInterface {
       unsub();
     }
     this._unsubscribers = [];
+    this._windowController?.destroy();
+    this._windowController = null;
     this._chatView?.destroy();
     this._settingsView?.destroy();
     this._host?.remove();

@@ -19,6 +19,16 @@ import { GeminiProvider } from '../src/providers/gemini.js';
 import { OpenAIProvider } from '../src/providers/openai.js';
 import { OpenRouterProvider } from '../src/providers/openrouter.js';
 import { ProviderRegistry } from '../src/providers/provider.js';
+import {
+  PANEL_DEFAULT_WIDTH,
+  PANEL_MIN_HEIGHT,
+  PANEL_MIN_WIDTH,
+  applyDragDelta,
+  applyResizeDelta,
+  clampPanelRect,
+  getDefaultPanelRect,
+  sanitizePanelGeometry
+} from '../src/ui/window.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,14 +60,45 @@ function createMemoryStorage() {
   };
 }
 
+function createSSEStream(chunks, { delayMs = 0, throwAfterIndex = -1 } = {}) {
+  const encoder = new TextEncoder();
+  let index = 0;
+  return new ReadableStream({
+    async pull(controller) {
+      if (throwAfterIndex >= 0 && index === throwAfterIndex) {
+        controller.error(new Error('Simulated stream connection drop'));
+        return;
+      }
+      if (index >= chunks.length) {
+        controller.close();
+        return;
+      }
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      controller.enqueue(encoder.encode(chunks[index]));
+      index += 1;
+    }
+  });
+}
+
 function createMockFetch(routes) {
   const calls = [];
   const fn = async (url, options = {}) => {
     calls.push({ url, options });
     for (const route of routes) {
       if (route.match(url, options)) {
-        const res = route.respond(url, options);
+        const res = await route.respond(url, options);
         const status = res.status || 200;
+        if (res.stream) {
+          return {
+            ok: status >= 200 && status < 300,
+            status,
+            statusText: res.statusText || 'OK',
+            body: res.stream,
+            text: async () => ''
+          };
+        }
         const bodyText =
           typeof res.body === 'string' ? res.body : JSON.stringify(res.body);
         return {
@@ -495,6 +536,290 @@ async function run() {
     const linkTokens = blocks[2].tokens.filter((t) => t.type === 'link');
     assert.equal(linkTokens.length, 1);
     assert.equal(linkTokens[0].href, 'https://turbowarp.org/');
+  });
+
+  // 8. Milestone 2 — Live SSE Streaming across all 3 providers
+  await test('OpenAIProvider streams split SSE chunks and terminates cleanly at [DONE]', async () => {
+    const mock = createMockFetch([
+      {
+        match: (url) => url.endsWith('/v1/chat/completions'),
+        respond: (_url, opts) => {
+          const payload = JSON.parse(opts.body);
+          assert.equal(payload.stream, true);
+          return {
+            stream: createSSEStream([
+              'data: {"model":"gpt-4o","choices":[{"delta":{"content":"Use "}}]}\n\n',
+              'data: {"choices":[{"delta":{"con',
+              'tent":"a forever"}}]}\n\n',
+              'data: {"choices":[{"delta":{"content":" loop."},"finish_reason":"stop"}]}\n\n',
+              'data: [DONE]\n\n'
+            ])
+          };
+        }
+      }
+    ]);
+
+    const provider = new OpenAIProvider({ fetchFn: mock.fn });
+    const deltas = [];
+    const result = await provider.chatStream({
+      apiKey: 'sk-test',
+      model: 'gpt-4o',
+      messages: [{ role: 'user', content: 'Hi' }],
+      onDelta: (d) => deltas.push(d)
+    });
+
+    assert.deepEqual(deltas, ['Use ', 'a forever', ' loop.']);
+    assert.equal(result.content, 'Use a forever loop.');
+    assert.equal(result.model, 'gpt-4o');
+  });
+
+  await test('OpenRouterProvider ignores SSE keep-alive comments and handles mid-stream errors', async () => {
+    const okMock = createMockFetch([
+      {
+        match: (url) => url.includes('openrouter.ai/api/v1/chat/completions'),
+        respond: () => ({
+          stream: createSSEStream([
+            ': OPENROUTER PROCESSING\n\n',
+            'data: {"model":"anthropic/claude-3.7-sonnet","choices":[{"delta":{"content":"Hello"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":" Scratcher!"}}]}\n\n',
+            'data: [DONE]\n\n'
+          ])
+        })
+      }
+    ]);
+
+    const provider = new OpenRouterProvider({ fetchFn: okMock.fn });
+    const deltas = [];
+    const res = await provider.chatStream({
+      apiKey: 'sk-or-test',
+      model: 'anthropic/claude-3.7-sonnet',
+      messages: [{ role: 'user', content: 'Hi' }],
+      onDelta: (d) => deltas.push(d)
+    });
+    assert.deepEqual(deltas, ['Hello', ' Scratcher!']);
+    assert.equal(res.content, 'Hello Scratcher!');
+
+    const errMock = createMockFetch([
+      {
+        match: (url) => url.includes('openrouter.ai/api/v1/chat/completions'),
+        respond: () => ({
+          stream: createSSEStream([
+            'data: {"error":{"code":429,"message":"Rate limited mid-stream"}}\n\n'
+          ])
+        })
+      }
+    ]);
+    const errProvider = new OpenRouterProvider({ fetchFn: errMock.fn });
+    await assert.rejects(
+      () =>
+        errProvider.chatStream({
+          apiKey: 'sk-or-test',
+          model: 'anthropic/claude-3.7-sonnet',
+          messages: [{ role: 'user', content: 'Hi' }]
+        }),
+      /Rate limited mid-stream/
+    );
+  });
+
+  await test('GeminiProvider streams :streamGenerateContent?alt=sse, handles thinking parts, and captures usage', async () => {
+    const mock = createMockFetch([
+      {
+        match: (url) => url.includes(':streamGenerateContent?alt=sse'),
+        respond: () => ({
+          stream: createSSEStream([
+            'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"secret reasoning"}]}}]}\n\n',
+            'data: {"candidates":[{"content":{"parts":[{"text":"Step 1: "}]}}]}\n\n',
+            'data: {"candidates":[{"content":{"parts":[{"text":"Add a move block."}]},"finishReason":"STOP"}],"usageMetadata":{"totalTokenCount":42}}\n\n'
+          ])
+        })
+      }
+    ]);
+
+    const provider = new GeminiProvider({ fetchFn: mock.fn });
+    let sawThinking = false;
+    const deltas = [];
+    const res = await provider.chatStream({
+      apiKey: 'AIza-test',
+      model: 'gemini-2.5-flash',
+      messages: [{ role: 'user', content: 'Move?' }],
+      onThinking: () => {
+        sawThinking = true;
+      },
+      onDelta: (d) => deltas.push(d)
+    });
+
+    assert.equal(sawThinking, true);
+    assert.deepEqual(deltas, ['Step 1: ', 'Add a move block.']);
+    assert.equal(res.content, 'Step 1: Add a move block.');
+    assert.equal(res.usage.totalTokenCount, 42);
+    assert.equal(res.content.includes('secret reasoning'), false);
+  });
+
+  // 9. AssistantEngine streaming lifecycle, cancellation, errors & rapid messages
+  await test('AssistantEngine preserves partial text on Stop, records timings, and rejects concurrent sends', async () => {
+    const storage = new StorageService(createMemoryStorage());
+    const events = new EventBus();
+    const settings = new SettingsManager({ storage, events });
+    settings.setApiKey('sk-valid', 'openai');
+    settings.setSelectedModel('gpt-4o', 'openai');
+
+    const mock = createMockFetch([
+      {
+        match: (url) => url.endsWith('/v1/chat/completions'),
+        respond: (_url, opts) => {
+          const encoder = new TextEncoder();
+          let step = 0;
+          return {
+            stream: new ReadableStream({
+              async pull(controller) {
+                if (opts.signal?.aborted) {
+                  controller.close();
+                  return;
+                }
+                if (step === 0) {
+                  controller.enqueue(
+                    encoder.encode('data: {"choices":[{"delta":{"content":"Partial answer"}}]}\n\n')
+                  );
+                  step += 1;
+                } else {
+                  await new Promise((resolve) => setTimeout(resolve, 60));
+                  if (!opts.signal?.aborted) {
+                    controller.enqueue(
+                      encoder.encode('data: {"choices":[{"delta":{"content":" more text"}}]}\n\n')
+                    );
+                  }
+                  controller.close();
+                }
+              }
+            })
+          };
+        }
+      }
+    ]);
+
+    const registry = new ProviderRegistry([new OpenAIProvider({ fetchFn: mock.fn })]);
+    const engine = new AssistantEngine({ settings, providers: registry, events });
+
+    const seenDeltas = [];
+    events.on('chat:stream-delta', ({ delta }) => seenDeltas.push(delta));
+
+    const sendPromise = engine.sendMessage('Test abort');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(engine.isGenerating(), true);
+    await assert.rejects(() => engine.sendMessage('Too fast'), /already generating/i);
+
+    engine.abort();
+    const stoppedMsg = await sendPromise;
+
+    assert.equal(engine.isGenerating(), false);
+    assert.equal(stoppedMsg.role, 'assistant');
+    assert.equal(stoppedMsg.status, 'stopped');
+    assert.equal(stoppedMsg.meta.stopped, true);
+    assert.equal(stoppedMsg.content, 'Partial answer');
+    assert.deepEqual(seenDeltas, ['Partial answer']);
+    assert.ok(engine.getLastTimings().totalMs >= 0);
+  });
+
+  await test('AssistantEngine handles empty streams, mid-stream connection drops, and 100-chunk responses', async () => {
+    const storage = new StorageService(createMemoryStorage());
+    const events = new EventBus();
+    const settings = new SettingsManager({ storage, events });
+    settings.setApiKey('sk-valid', 'openai');
+    settings.setSelectedModel('gpt-4o', 'openai');
+
+    let mode = 'empty';
+    const mock = createMockFetch([
+      {
+        match: (url) => url.endsWith('/v1/chat/completions'),
+        respond: () => {
+          if (mode === 'empty') {
+            return { stream: createSSEStream(['data: [DONE]\n\n']) };
+          }
+          if (mode === 'drop') {
+            return {
+              stream: createSSEStream(
+                [
+                  'data: {"choices":[{"delta":{"content":"Before drop"}}]}\n\n',
+                  'data: {"choices":[{"delta":{"content":"!"}}]}\n\n'
+                ],
+                { throwAfterIndex: 1 }
+              )
+            };
+          }
+          const manyChunks = Array.from({ length: 100 }, (_, i) =>
+            `data: {"choices":[{"delta":{"content":"${i} "}}]}\n\n`
+          );
+          manyChunks.push('data: [DONE]\n\n');
+          return { stream: createSSEStream(manyChunks) };
+        }
+      }
+    ]);
+
+    const registry = new ProviderRegistry([new OpenAIProvider({ fetchFn: mock.fn })]);
+    const engine = new AssistantEngine({ settings, providers: registry, events });
+
+    // Empty stream -> clean error message, placeholder removed
+    const emptyRes = await engine.sendMessage('Empty?');
+    assert.equal(emptyRes.role, 'error');
+    assert.equal(emptyRes.meta.code, 'empty_response');
+
+    // Mid-stream drop -> preserves partial text AND appends error
+    mode = 'drop';
+    const dropRes = await engine.sendMessage('Drop?');
+    assert.equal(dropRes.role, 'error');
+    const historyAfterDrop = engine.getHistory();
+    const partial = historyAfterDrop.find(
+      (m) => m.role === 'assistant' && m.content === 'Before drop'
+    );
+    assert.ok(partial, 'Partial text before connection drop must be preserved');
+    assert.equal(partial.meta.interrupted, true);
+
+    // 100-chunk long response + Teacher Mode read-only regression check
+    mode = 'long';
+    settings.setTeacherMode(true);
+    const longRes = await engine.sendMessage('Long?');
+    assert.equal(longRes.role, 'assistant');
+    assert.equal(longRes.status, 'complete');
+    assert.equal(longRes.meta.teacherMode, true);
+    assert.equal(longRes.content.trim().split(' ').length, 100);
+    assert.ok(engine.getSystemPrompt().includes('TEACHER MODE (STRICTLY READ-ONLY)'));
+  });
+
+  // 10. Window drag, resize, clamping & persistence tests
+  await test('Window geometry helpers handle drag, multi-edge resize, viewport clamping, and corrupt persistence', () => {
+    const vp = { width: 1280, height: 800 };
+    const def = getDefaultPanelRect(vp);
+    assert.equal(def.width, PANEL_DEFAULT_WIDTH);
+    assert.ok(def.x + def.width <= vp.width);
+
+    // Corrupt storage falls back to default
+    const fallback = sanitizePanelGeometry({ x: 'bad', y: null }, vp);
+    assert.deepEqual(fallback, def);
+
+    // Drag clamps inside viewport boundaries
+    const draggedRight = applyDragDelta(def, 5000, 5000, vp);
+    assert.ok(draggedRight.x + draggedRight.width <= vp.width);
+    assert.ok(draggedRight.y + draggedRight.height <= vp.height);
+    const draggedTopLeft = applyDragDelta(def, -5000, -5000, vp);
+    assert.ok(draggedTopLeft.x >= 0);
+    assert.ok(draggedTopLeft.y >= 0);
+
+    // Left resize preserves right edge and respects min width
+    const resizedLeft = applyResizeDelta(def, 'left', -80, 0, vp);
+    assert.equal(resizedLeft.x + resizedLeft.width, def.x + def.width);
+    assert.equal(resizedLeft.width, def.width + 80);
+
+    const shrunkMin = applyResizeDelta(def, 'bottom-right', -999, -999, vp);
+    assert.equal(shrunkMin.width, PANEL_MIN_WIDTH);
+    assert.equal(shrunkMin.height, PANEL_MIN_HEIGHT);
+
+    // Small viewport keeps window accessible
+    const tinyVp = { width: 300, height: 320 };
+    const clampedTiny = clampPanelRect(def, tinyVp);
+    assert.ok(clampedTiny.width <= tinyVp.width);
+    assert.ok(clampedTiny.height <= tinyVp.height);
+    assert.ok(clampedTiny.x >= 0);
+    assert.ok(clampedTiny.y >= 0);
   });
 
   console.log(`\nAll ${passed} verification tests passed.`);

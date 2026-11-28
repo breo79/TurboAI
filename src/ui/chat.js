@@ -1,3 +1,4 @@
+import { formatTimestamp, nowMs } from '../core/utils.js';
 import { createIcon, el, renderMarkdown } from './components.js';
 
 const STARTER_PROMPTS = [
@@ -6,9 +7,11 @@ const STARTER_PROMPTS = [
   'Help me brainstorm a fun boss fight mechanic for a Scratch game.'
 ];
 
+const STREAM_RENDER_INTERVAL_MS = 50;
+
 /**
- * Lightweight conversational interface supporting markdown code blocks,
- * copyable snippets, loading/stop controls, and Teacher Mode visibility.
+ * Lightweight conversational interface supporting live incremental streaming,
+ * coalesced Markdown rendering, copyable snippets, and Stop cancellation.
  */
 export class ChatView {
   constructor({ assistant, settings, providers, projectInspector, events, onOpenSettings }) {
@@ -21,6 +24,10 @@ export class ChatView {
 
     this._includeProjectContext = true;
     this._unsubscribers = [];
+    this._messageNodes = new Map();
+    this._pendingStreamContent = new Map();
+    this._streamRafId = null;
+    this._lastStreamRenderAt = 0;
     this._refs = {};
 
     this.root = this._build();
@@ -52,7 +59,7 @@ export class ChatView {
         title: 'Clear conversation',
         onclick: () => this._assistant.clearHistory()
       },
-      createIcon('trash', 14),
+      createIcon('trash', 13),
       el('span', { textContent: 'Clear' })
     );
 
@@ -64,33 +71,6 @@ export class ChatView {
     );
 
     const messagesContainer = el('div', { className: 'ta-chat-messages' });
-
-    const loadingRow = el(
-      'div',
-      { className: 'ta-loading-row ta-hidden' },
-      el(
-        'div',
-        { style: 'display:flex;align-items:center;gap:8px;' },
-        el(
-          'div',
-          { className: 'ta-dots' },
-          el('span', { className: 'ta-dot' }),
-          el('span', { className: 'ta-dot' }),
-          el('span', { className: 'ta-dot' })
-        ),
-        el('span', { textContent: 'TurboAI is thinking...' })
-      ),
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'ta-icon-btn',
-          onclick: () => this._assistant.abort()
-        },
-        createIcon('stop', 13),
-        el('span', { textContent: 'Stop' })
-      )
-    );
 
     const contextCheckbox = el('input', {
       type: 'checkbox',
@@ -113,7 +93,7 @@ export class ChatView {
       placeholder: 'Ask about Scratch blocks, debugging, or game ideas...',
       oninput: () => {
         this._autoResizeInput();
-        this._updateSendButton();
+        this._updateActionButtons();
       },
       onkeydown: (e) => {
         if (e.key === 'Enter' && !e.shiftKey) {
@@ -128,17 +108,30 @@ export class ChatView {
       {
         type: 'button',
         className: 'ta-send-btn',
+        title: 'Send message',
         disabled: true,
         onclick: () => this._submitCurrentInput()
       },
-      createIcon('send', 15)
+      createIcon('send', 14)
+    );
+
+    const stopBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'ta-stop-btn ta-hidden',
+        title: 'Stop generating',
+        onclick: () => this._assistant.abort()
+      },
+      createIcon('stop', 13),
+      el('span', { textContent: 'Stop' })
     );
 
     const composer = el(
       'div',
       { className: 'ta-composer' },
       el('div', { className: 'ta-composer-top' }, contextLabel),
-      el('div', { className: 'ta-composer-row' }, input, sendBtn)
+      el('div', { className: 'ta-composer-row' }, input, sendBtn, stopBtn)
     );
 
     this._refs = {
@@ -146,13 +139,13 @@ export class ChatView {
       teacherPill,
       clearBtn,
       messagesContainer,
-      loadingRow,
       contextCheckbox,
       input,
-      sendBtn
+      sendBtn,
+      stopBtn
     };
 
-    return el('div', { className: 'ta-view' }, chatBar, messagesContainer, loadingRow, composer);
+    return el('div', { className: 'ta-view' }, chatBar, messagesContainer, composer);
   }
 
   _bindEvents() {
@@ -160,13 +153,28 @@ export class ChatView {
       this._events.on('chat:message', (msg) => {
         this._appendMessageNode(msg);
       }),
+      this._events.on('chat:stream-status', ({ id, phase }) => {
+        this._updatePlaceholderStatus(id, phase);
+      }),
+      this._events.on('chat:stream-delta', ({ id, content }) => {
+        this._scheduleStreamRender(id, content);
+      }),
+      this._events.on('chat:stream-end', ({ message }) => {
+        this._finalizeStreamedMessage(message);
+      }),
+      this._events.on('chat:message-removed', ({ id }) => {
+        this._removeMessageNode(id);
+      }),
       this._events.on('chat:cleared', () => {
+        this._cancelStreamRaf();
+        this._pendingStreamContent.clear();
         this._renderHistory();
       }),
       this._events.on('chat:loading', ({ loading }) => {
-        this._refs.loadingRow.classList.toggle('ta-hidden', !loading);
-        this._updateSendButton();
-        this._scrollToBottom();
+        this._updateActionButtons(loading);
+        if (!loading) {
+          this._refs.input.focus();
+        }
       }),
       this._events.on('settings:changed', () => {
         this._syncHeaderBar();
@@ -204,24 +212,28 @@ export class ChatView {
   _autoResizeInput() {
     const textarea = this._refs.input;
     textarea.style.height = 'auto';
-    textarea.style.height = `${Math.min(130, Math.max(38, textarea.scrollHeight))}px`;
+    textarea.style.height = `${Math.min(130, Math.max(36, textarea.scrollHeight))}px`;
   }
 
-  _updateSendButton() {
+  _updateActionButtons(loading = this._assistant.isGenerating()) {
     const hasText = Boolean(this._refs.input.value.trim());
-    this._refs.sendBtn.disabled = !hasText || this._assistant.isGenerating();
+    this._refs.sendBtn.disabled = !hasText || loading;
+    this._refs.sendBtn.classList.toggle('ta-hidden', loading);
+    this._refs.stopBtn.classList.toggle('ta-hidden', !loading);
   }
 
   async _submitCurrentInput() {
     const text = this._refs.input.value.trim();
     if (!text || this._assistant.isGenerating()) return;
 
+    const submittedAt = nowMs();
     this._refs.input.value = '';
     this._autoResizeInput();
-    this._updateSendButton();
+    this._updateActionButtons(true);
 
     await this._assistant.sendMessage(text, {
-      includeProjectContext: this._includeProjectContext
+      includeProjectContext: this._includeProjectContext,
+      submittedAt
     });
   }
 
@@ -236,7 +248,7 @@ export class ChatView {
           onclick: () => {
             this._refs.input.value = prompt;
             this._autoResizeInput();
-            this._updateSendButton();
+            this._updateActionButtons();
             this._refs.input.focus();
           }
         })
@@ -255,13 +267,68 @@ export class ChatView {
     );
   }
 
+  _createMetaNode(msg) {
+    const meta = el('div', { className: 'ta-msg-meta' });
+    const parts = [];
+
+    if (msg.role === 'user') {
+      const ts = formatTimestamp(msg.timestamp);
+      if (ts) parts.push(ts);
+    } else if (msg.role === 'assistant') {
+      if (msg.meta?.providerName || msg.meta?.model) {
+        parts.push(`${msg.meta.providerName || ''} ${msg.meta.model || ''}`.trim());
+      }
+      const ts = formatTimestamp(msg.timestamp);
+      if (ts) parts.push(ts);
+    }
+
+    if (parts.length > 0) {
+      meta.appendChild(el('span', { textContent: parts.join(' · ') }));
+    }
+
+    if (msg.meta?.teacherMode) {
+      meta.appendChild(el('span', { className: 'ta-meta-tag', textContent: 'Teacher Mode' }));
+    }
+    if (msg.meta?.stopped || msg.status === 'stopped') {
+      meta.appendChild(
+        el('span', { className: 'ta-meta-tag ta-meta-tag-stopped', textContent: 'Stopped' })
+      );
+    }
+    if (msg.meta?.interrupted) {
+      meta.appendChild(
+        el('span', { className: 'ta-meta-tag ta-meta-tag-stopped', textContent: 'Interrupted' })
+      );
+    }
+
+    return meta.childNodes.length > 0 ? meta : null;
+  }
+
+  _createStreamingPlaceholder(label = 'Connecting...') {
+    return el(
+      'div',
+      { className: 'ta-stream-placeholder' },
+      el(
+        'div',
+        { className: 'ta-dots' },
+        el('span', { className: 'ta-dot' }),
+        el('span', { className: 'ta-dot' }),
+        el('span', { className: 'ta-dot' })
+      ),
+      el('span', { className: 'ta-stream-label', textContent: label })
+    );
+  }
+
   _createMessageElement(msg) {
     if (msg.role === 'user') {
-      return el(
+      const metaNode = this._createMetaNode(msg);
+      const node = el(
         'div',
         { className: 'ta-msg ta-msg-user' },
-        el('div', { className: 'ta-bubble', textContent: msg.content })
+        el('div', { className: 'ta-bubble', textContent: msg.content }),
+        metaNode
       );
+      this._messageNodes.set(msg.id, { root: node, bubble: null, metaSlot: null });
+      return node;
     }
 
     if (msg.role === 'error') {
@@ -270,7 +337,7 @@ export class ChatView {
         msg.meta?.code === 'missing_model' ||
         msg.meta?.code === 'auth_error';
 
-      return el(
+      const node = el(
         'div',
         { className: 'ta-msg ta-msg-error' },
         el(
@@ -292,31 +359,138 @@ export class ChatView {
             : null
         )
       );
+      this._messageNodes.set(msg.id, { root: node, bubble: null, metaSlot: null });
+      return node;
     }
 
-    const metaParts = [];
-    if (msg.meta?.providerName || msg.meta?.model) {
-      metaParts.push(`${msg.meta.providerName || ''} ${msg.meta.model || ''}`.trim());
-    }
-    if (msg.meta?.teacherMode) {
-      metaParts.push('Teacher Mode');
+    const bubble = el('div', { className: 'ta-bubble' });
+    if (msg.status === 'streaming' && !msg.content) {
+      bubble.appendChild(this._createStreamingPlaceholder('Connecting...'));
+    } else {
+      bubble.appendChild(renderMarkdown(msg.content));
+      if (msg.status === 'streaming') {
+        bubble.appendChild(el('span', { className: 'ta-stream-caret' }));
+      }
     }
 
-    return el(
-      'div',
-      { className: 'ta-msg ta-msg-assistant' },
-      el('div', { className: 'ta-bubble' }, renderMarkdown(msg.content)),
-      metaParts.length > 0
-        ? el('div', { className: 'ta-msg-meta', textContent: metaParts.join(' · ') })
-        : null
-    );
+    const metaSlot = el('div');
+    const metaNode = msg.status === 'streaming' ? null : this._createMetaNode(msg);
+    if (metaNode) {
+      metaSlot.appendChild(metaNode);
+    }
+
+    const node = el('div', { className: 'ta-msg ta-msg-assistant' }, bubble, metaSlot);
+    this._messageNodes.set(msg.id, { root: node, bubble, metaSlot });
+    return node;
+  }
+
+  _updatePlaceholderStatus(id, phase) {
+    const entry = this._messageNodes.get(id);
+    if (!entry?.bubble) return;
+    const label = entry.bubble.querySelector('.ta-stream-label');
+    if (label) {
+      label.textContent = phase === 'thinking' ? 'Thinking...' : 'Connecting...';
+    }
+  }
+
+  _scheduleStreamRender(id, content) {
+    this._pendingStreamContent.set(id, content);
+    if (this._streamRafId !== null) return;
+
+    const raf =
+      typeof globalThis.requestAnimationFrame === 'function'
+        ? globalThis.requestAnimationFrame.bind(globalThis)
+        : (fn) => setTimeout(fn, 16);
+
+    const tick = () => {
+      this._streamRafId = null;
+      const now = nowMs();
+      if (now - this._lastStreamRenderAt < STREAM_RENDER_INTERVAL_MS && this._pendingStreamContent.size > 0) {
+        this._streamRafId = raf(tick);
+        return;
+      }
+      this._flushPendingStreamRenders();
+    };
+
+    this._streamRafId = raf(tick);
+  }
+
+  _flushPendingStreamRenders() {
+    if (this._pendingStreamContent.size === 0) return;
+    const wasNearBottom = this._isNearBottom();
+    this._lastStreamRenderAt = nowMs();
+
+    for (const [id, content] of this._pendingStreamContent.entries()) {
+      const entry = this._messageNodes.get(id);
+      if (!entry?.bubble) continue;
+      entry.bubble.replaceChildren(
+        renderMarkdown(content),
+        el('span', { className: 'ta-stream-caret' })
+      );
+    }
+    this._pendingStreamContent.clear();
+
+    if (wasNearBottom) {
+      this._scrollToBottom();
+    }
+  }
+
+  _cancelStreamRaf() {
+    if (this._streamRafId !== null) {
+      if (typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(this._streamRafId);
+      } else {
+        clearTimeout(this._streamRafId);
+      }
+      this._streamRafId = null;
+    }
+  }
+
+  _finalizeStreamedMessage(message) {
+    if (!message) return;
+    this._cancelStreamRaf();
+    this._pendingStreamContent.delete(message.id);
+
+    const wasNearBottom = this._isNearBottom();
+    const entry = this._messageNodes.get(message.id);
+
+    if (entry?.bubble) {
+      entry.bubble.replaceChildren(renderMarkdown(message.content));
+      if (entry.metaSlot) {
+        entry.metaSlot.replaceChildren();
+        const metaNode = this._createMetaNode(message);
+        if (metaNode) {
+          entry.metaSlot.appendChild(metaNode);
+        }
+      }
+    }
+
+    this._assistant.recordRenderComplete(message.id);
+
+    if (wasNearBottom) {
+      this._scrollToBottom();
+    }
+  }
+
+  _removeMessageNode(id) {
+    this._pendingStreamContent.delete(id);
+    const entry = this._messageNodes.get(id);
+    if (entry?.root) {
+      entry.root.remove();
+    }
+    this._messageNodes.delete(id);
+
+    if (this._assistant.getHistory().length === 0) {
+      this._renderHistory();
+    }
   }
 
   _renderHistory() {
     const container = this._refs.messagesContainer;
     container.replaceChildren();
-    const history = this._assistant.getHistory();
+    this._messageNodes.clear();
 
+    const history = this._assistant.getHistory();
     if (history.length === 0) {
       container.appendChild(this._renderEmptyState());
       return;
@@ -334,8 +508,21 @@ export class ChatView {
     if (empty) {
       empty.remove();
     }
+    const wasNearBottom = this._isNearBottom();
     container.appendChild(this._createMessageElement(msg));
-    this._scrollToBottom();
+
+    if (msg.role === 'assistant' && msg.status === 'complete') {
+      this._assistant.recordRenderComplete(msg.id);
+    }
+
+    if (msg.role === 'user' || wasNearBottom) {
+      this._scrollToBottom();
+    }
+  }
+
+  _isNearBottom() {
+    const container = this._refs.messagesContainer;
+    return container.scrollHeight - container.scrollTop - container.clientHeight < 72;
   }
 
   _scrollToBottom() {
@@ -348,6 +535,9 @@ export class ChatView {
   }
 
   destroy() {
+    this._cancelStreamRaf();
+    this._pendingStreamContent.clear();
+    this._messageNodes.clear();
     for (const unsub of this._unsubscribers) {
       unsub();
     }

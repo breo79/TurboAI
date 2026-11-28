@@ -2,6 +2,7 @@ import { safeJsonParse } from './utils.js';
 
 export const SETTINGS_KEY = 'turboai:v1:settings';
 export const REMEMBERED_KEYS_KEY = 'turboai:v1:remembered_api_keys_unencrypted';
+export const WINDOW_GEOMETRY_KEY = 'turboai:v1:window_geometry';
 
 export const STORAGE_SECURITY_NOTICE =
   'Remembered API keys are stored unencrypted in browser localStorage and can be read by scripts on the same origin.';
